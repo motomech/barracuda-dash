@@ -597,6 +597,7 @@ const Obd = {
     if (!this.pipe || this.pipe.dead) throw new Error('link closed');
     for (let k = 0; this.drain && k < 20; k++) await sleep(50);
     this.drain = false; this.buf = '';
+    this.lastCmd = c; this.lastAt = now();
     return new Promise((res, rej) => {
       const w = { res, t: setTimeout(() => { if (this.waiter === w) { this.waiter = null; this.drain = true; } res(null); }, ms || 1500) };
       this.waiter = w;
@@ -619,7 +620,7 @@ const Obd = {
         this.set('connecting', 'Opening the reader');
         log('OBD: opening ' + (this.src.kind === 'classic' ? 'classic Bluetooth reader' : 'BLE reader'));
         this.pipe = this.src.kind === 'classic' ? new SerialPipe(this.src.port) : new BlePipe(this.src.dev);
-        await this.pipe.open((t) => this.onText(t), (w) => { if (id === this.loopId) log('OBD: ' + w); });
+        await this.pipe.open((t) => this.onText(t), (w) => { if (id === this.loopId) log('OBD: ' + w + (this.lastCmd ? ' (last sent: ' + this.lastCmd + ', ' + Math.round(now() - this.lastAt) + ' ms before)' : '')); });
         log('OBD: link open');
         await this.resetElm();
         fails = 0;
@@ -653,12 +654,11 @@ const Obd = {
     this.supported = d.slice(0, 4);
     const dp = await this.cmd('ATDP', 1500); if (dp) L.obd.proto = dp.replace(/^AUTO,?\s*/i, '');
     log('OBD: ECU found' + (L.obd.proto ? ', ' + L.obd.proto : ''));
-    await this.readCodes();
     return true;
   },
   async q(pid, n) { const r = await this.cmd('01' + pid.toString(16).toUpperCase().padStart(2, '0'), 1500); const d = r && pidData(r, pid); return d && d.length >= n ? d : null; },
   async poll(alive) {
-    let slot = 0, misses = 0, lastCodes = now();
+    let slot = 0, misses = 0, lastCodes = now() - 40000, got = 0;
     while (alive() && !this.pipe.dead) {
       let ok = false;
       if (slot++ % 2 === 0 && this.has(0x0C)) {
@@ -670,8 +670,9 @@ const Obd = {
         else { const r = await this.cmd('ATRV', 1500), m = r && /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); ok = true; } }
       }
       misses = ok ? 0 : misses + 1;
+      if (ok && ++got === 20) log('OBD: readings coming in');
       if (misses > 20) return;                       // back to looking for the ECU, link stays open
-      if (now() - lastCodes > 30000) { lastCodes = now(); await this.readCodes(); }
+      if (now() - lastCodes > 60000) { lastCodes = now(); log('OBD: reading trouble codes'); await this.readCodes(); log('OBD: codes ' + (L.obd.codes && L.obd.codes.length ? L.obd.codes.join(' ') : 'none')); }
     }
   },
   async readCodes() {
