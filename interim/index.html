@@ -97,6 +97,7 @@ table.live td{padding:6px 4px;border-bottom:1px solid var(--line);vertical-align
 table.live td:first-child{color:var(--muted)}
 table.live td.v{text-align:right;font-family:var(--mono);font-size:13px;white-space:nowrap}
 .codes{display:flex;flex-direction:column;gap:6px}
+.logbox{margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.5;color:var(--fg)}
 .code{display:flex;align-items:center;gap:10px;font-family:var(--mono)}
 .code label{display:flex;align-items:center;gap:6px;font:500 13px var(--sans);color:var(--muted);margin-left:auto}
 .code input{width:auto;min-height:0}
@@ -353,6 +354,13 @@ const L = {
 const FRESH_SEN = 2000, FRESH_OBD = 3000, FRESH_GPS = 3000;
 let demo = false;
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const LOG = [];
+function log(msg) {
+  const d = new Date(), t = d.toTimeString().slice(0, 8);
+  LOG.push(t + '  ' + msg); if (LOG.length > 60) LOG.shift();
+  const e = document.getElementById('logBox'); if (e) { e.textContent = LOG.join('\n'); e.scrollTop = e.scrollHeight; }
+}
 let toastT = 0;
 function toast(msg, isErr) { const t = $('#toast'); t.textContent = msg; t.className = 'toast on' + (isErr ? ' err' : ''); clearTimeout(toastT); toastT = setTimeout(() => (t.className = 'toast'), isErr ? 5000 : 2200); }
 
@@ -424,7 +432,7 @@ const Senders = {
   },
   attach() {
     this.want = true; L.sen.name = this.dev.name || 'sender box';
-    if (!this.dev._bx) { this.dev._bx = 1; this.dev.addEventListener('gattserverdisconnected', () => { L.sen.state = this.want ? 'retry' : 'off'; ui(); if (this.want) setTimeout(() => this.connect(), 1500); }); }
+    if (!this.dev._bx) { this.dev._bx = 1; this.dev.addEventListener('gattserverdisconnected', () => { log('Senders: link dropped'); L.sen.state = this.want ? 'retry' : 'off'; ui(); if (this.want) setTimeout(() => this.connect(), 1500); }); }
     this.connect();
   },
   async connect() {
@@ -435,7 +443,7 @@ const Senders = {
       const ch = await (await srv.getPrimaryService(SEN_SVC)).getCharacteristic(SEN_DATA);
       ch.addEventListener('characteristicvaluechanged', (e) => onSenderPacket(e.target.value));
       await ch.startNotifications();
-      L.sen.state = 'on'; ui(); toast('Sender box connected');
+      L.sen.state = 'on'; ui(); toast('Sender box connected'); log('Senders: connected');
     } catch (e) {
       L.sen.state = 'retry'; ui();
       setTimeout(() => this.connect(), 3000);
@@ -458,18 +466,22 @@ const OBD_SVCS = [0xfff0, 0xffe0, 0x18f0, 'e7810a71-73ae-499d-8c15-faa9aef0c3f2'
 
 class SerialPipe {           // classic Bluetooth (SPP) through Chrome's Web Serial
   constructor(port) { this.port = port; this.kind = 'classic'; }
-  async open(onText) {
+  async open(onText, onDrop) {
     await this.port.open({ baudRate: 38400 });
     this.writer = this.port.writable.getWriter();
     const dec = new TextDecoder();
     this.reading = (async () => {
       const rd = this.port.readable.getReader(); this.reader = rd;
+      let why = 'reader closed the link';
       try { for (;;) { const { value, done } = await rd.read(); if (done) break; onText(dec.decode(value, { stream: true })); } }
+      catch (e) { why = 'read failed: ' + (e.message || e.name); }
       finally { try { rd.releaseLock(); } catch (e) {} }
+      if (!this.closing) { this.dead = true; onDrop && onDrop(why); }
     })();
   }
-  async write(s) { await this.writer.write(new TextEncoder().encode(s)); }
+  async write(s) { try { await this.writer.write(new TextEncoder().encode(s)); } catch (e) { this.dead = true; throw new Error('write failed: ' + (e.message || e.name)); } }
   async close() {
+    this.closing = true;
     try { this.reader && await this.reader.cancel(); } catch (e) {}
     try { this.writer && this.writer.releaseLock(); } catch (e) {}
     try { await this.port.close(); } catch (e) {}
@@ -492,7 +504,7 @@ class BlePipe {              // Bluetooth LE reader through Web Bluetooth
     const dec = new TextDecoder();
     rx.addEventListener('characteristicvaluechanged', (e) => onText(dec.decode(e.target.value, { stream: true })));
     await rx.startNotifications();
-    if (!this.dev._bx) { this.dev._bx = 1; this.dev.addEventListener('gattserverdisconnected', () => onDrop && onDrop()); }
+    this.dev.ongattserverdisconnected = () => { this.dead = true; onDrop && onDrop('Bluetooth link dropped'); };
   }
   async write(s) {
     const b = new TextEncoder().encode(s);
@@ -502,7 +514,7 @@ class BlePipe {              // Bluetooth LE reader through Web Bluetooth
       else if (this.tx.writeValueWithResponse) await this.tx.writeValueWithResponse(part); else await this.tx.writeValue(part);
     }
   }
-  async close() { try { this.dev.gatt.disconnect(); } catch (e) {} }
+  async close() { this.dev.ongattserverdisconnected = null; try { this.dev.gatt.disconnect(); } catch (e) {} }
 }
 
 // ---- ELM327 talk ----
@@ -572,14 +584,21 @@ const Obd = {
   onText(s) {
     this.buf += s;
     if (this.buf.length > 8192) this.buf = this.buf.slice(-4096);
-    const i = this.buf.indexOf('>');
-    if (i >= 0 && this.waiter) { const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1); const w = this.waiter; this.waiter = null; clearTimeout(w.t); w.res(r.trim()); }
+    for (;;) {
+      const i = this.buf.indexOf('>'); if (i < 0) break;
+      const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1);
+      if (this.drain) { this.drain = false; continue; }          // late answer to a command that timed out
+      if (this.waiter) { const w = this.waiter; this.waiter = null; clearTimeout(w.t); w.res(r.trim()); }
+    }
   },
-  cmd(c, ms) {
+  // Send one command and wait for the ELM's '>' prompt. A timeout is not fatal: the late answer is
+  // thrown away when it arrives, so it can't be mistaken for the next command's answer.
+  async cmd(c, ms) {
+    if (!this.pipe || this.pipe.dead) throw new Error('link closed');
+    for (let k = 0; this.drain && k < 20; k++) await sleep(50);
+    this.drain = false; this.buf = '';
     return new Promise((res, rej) => {
-      if (!this.pipe) { rej(new Error('closed')); return; }
-      this.buf = '';
-      const w = { res, t: setTimeout(() => { if (this.waiter === w) this.waiter = null; rej(new Error('timeout ' + c)); }, ms || 1500) };
+      const w = { res, t: setTimeout(() => { if (this.waiter === w) { this.waiter = null; this.drain = true; } res(null); }, ms || 1500) };
       this.waiter = w;
       this.pipe.write(c + '\r').catch((e) => { if (this.waiter === w) { this.waiter = null; clearTimeout(w.t); } rej(e); });
     });
@@ -588,41 +607,59 @@ const Obd = {
     const s = this.supported; if (!s) return true;
     const i = pid - 1; return !!(s[i >> 3] & (0x80 >> (i & 7)));
   },
+  set(state, msg) { if (L.obd.state !== state || L.obd.msg !== (msg || '')) { L.obd.state = state; L.obd.msg = msg || ''; ui(); } },
+  // The reader link stays open as long as the reader is there. Key off or a quiet ECU only
+  // changes the status; the link is reopened only when it really closes.
   async run(id) {
     const alive = () => id === this.loopId && this.want;
-    const dropped = () => { if (id === this.loopId) { L.obd.state = 'retry'; ui(); } };
+    let fails = 0;
     while (alive()) {
+      let why = '';
       try {
-        L.obd.state = 'connecting'; L.obd.msg = 'Connecting to the reader'; ui();
+        this.set('connecting', 'Opening the reader');
+        log('OBD: opening ' + (this.src.kind === 'classic' ? 'classic Bluetooth reader' : 'BLE reader'));
         this.pipe = this.src.kind === 'classic' ? new SerialPipe(this.src.port) : new BlePipe(this.src.dev);
-        await this.pipe.open((t) => this.onText(t), dropped);
-        await this.init(alive);
-        L.obd.state = 'on'; L.obd.msg = ''; ui();
-        await this.poll(alive);
-      } catch (e) {
-        if (!alive()) break;
-        L.obd.state = 'retry'; L.obd.msg = e.message || String(e); ui();
-      }
+        await this.pipe.open((t) => this.onText(t), (w) => { if (id === this.loopId) log('OBD: ' + w); });
+        log('OBD: link open');
+        await this.resetElm();
+        fails = 0;
+        while (alive() && !this.pipe.dead) {
+          if (!(await this.findEcu())) { this.set('ecu', 'Reader connected. ECU not answering (key on?)'); await sleep(3000); continue; }
+          this.set('on');
+          await this.poll(alive);
+          if (alive() && !this.pipe.dead) log('OBD: ECU went quiet');
+        }
+        why = this.pipe && this.pipe.dead ? 'link closed' : '';
+      } catch (e) { why = e.message || String(e); log('OBD: ' + why); }
       const p = this.pipe; this.pipe = null; if (p) await p.close();
       if (!alive()) break;
-      await new Promise((r) => setTimeout(r, 3000));
+      fails++;
+      this.set('retry', why);
+      await sleep(Math.min(15000, 2000 * fails));
     }
   },
-  async init(alive) {
-    try { await this.cmd('ATZ', 2500); } catch (e) { await this.cmd('ATZ', 2500); }
-    for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATAT1', 'ATSP0']) { if (!alive()) return; try { await this.cmd(c, 1500); } catch (e) {} }
-    L.obd.msg = 'Talking to the ECU (key on?)'; ui();
-    const r = await this.cmd('0100', 10000);
-    const d = pidData(r, 0x00);
-    if (!d || d.length < 4) throw new Error(ELM_ERR.test(r) ? 'ECU not answering (key on?)' : 'no answer from the ECU');
-    this.supported = d.slice(0, 4);
-    try { L.obd.proto = (await this.cmd('ATDP', 1500)).replace(/^AUTO,?\s*/i, ''); } catch (e) {}
-    await this.readCodes();
+  async resetElm() {
+    let r = await this.cmd('ATZ', 3000);
+    if (r == null) { await sleep(500); r = await this.cmd('ATZ', 3000); }
+    if (r == null) throw new Error('reader did not answer ATZ');
+    log('OBD: reader says ' + (r.replace(/[\r\n]+/g, ' ').trim() || '(blank)'));
+    for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATAT1', 'ATSP0']) await this.cmd(c, 1500);
   },
-  async q(pid, n) { const r = await this.cmd('01' + pid.toString(16).toUpperCase().padStart(2, '0'), 1200); const d = pidData(r, pid); return d && d.length >= n ? d : null; },
+  async findEcu() {
+    this.set(L.obd.state === 'ecu' ? 'ecu' : 'connecting', 'Looking for the ECU (key on?)');
+    const r = await this.cmd('0100', 12000);
+    const d = r && pidData(r, 0x00);
+    if (!d || d.length < 4) { log('OBD: 0100 -> ' + (r == null ? 'no reply' : r.replace(/[\r\n]+/g, ' ').trim())); return false; }
+    this.supported = d.slice(0, 4);
+    const dp = await this.cmd('ATDP', 1500); if (dp) L.obd.proto = dp.replace(/^AUTO,?\s*/i, '');
+    log('OBD: ECU found' + (L.obd.proto ? ', ' + L.obd.proto : ''));
+    await this.readCodes();
+    return true;
+  },
+  async q(pid, n) { const r = await this.cmd('01' + pid.toString(16).toUpperCase().padStart(2, '0'), 1500); const d = r && pidData(r, pid); return d && d.length >= n ? d : null; },
   async poll(alive) {
     let slot = 0, misses = 0, lastCodes = now();
-    while (alive()) {
+    while (alive() && !this.pipe.dead) {
       let ok = false;
       if (slot++ % 2 === 0 && this.has(0x0C)) {
         const d = await this.q(0x0C, 2); if (d) { L.obd.rpm = ((d[0] << 8) | d[1]) / 4; L.obd.rpmT = now(); ok = true; }
@@ -630,15 +667,15 @@ const Obd = {
         const k = (slot >> 1) % 3;
         if (k === 0 && this.has(0x05)) { const d = await this.q(0x05, 1); if (d) { L.obd.cool = (d[0] - 40) * 9 / 5 + 32; L.obd.coolT = now(); ok = true; } }
         else if (k === 1 && this.has(0x0D)) { const d = await this.q(0x0D, 1); if (d) { L.obd.mph = d[0] * 0.621371; L.obd.mphT = now(); ok = true; } }
-        else { const r = await this.cmd('ATRV', 1200), m = /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); ok = true; } }
+        else { const r = await this.cmd('ATRV', 1500), m = r && /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); ok = true; } }
       }
       misses = ok ? 0 : misses + 1;
-      if (misses > 12) throw new Error('ECU stopped answering');
+      if (misses > 20) return;                       // back to looking for the ECU, link stays open
       if (now() - lastCodes > 30000) { lastCodes = now(); await this.readCodes(); }
     }
   },
   async readCodes() {
-    try { const r = await this.cmd('03', 4000); L.obd.codes = parseDtc(r); L.obd.codesT = Date.now(); if ($('#sheet').classList.contains('on')) renderCodes(); } catch (e) {}
+    try { const r = await this.cmd('03', 4000); if (r == null) return; L.obd.codes = parseDtc(r); L.obd.codesT = Date.now(); if ($('#sheet').classList.contains('on')) renderCodes(); } catch (e) {}
   },
 };
 
@@ -891,7 +928,7 @@ function ui() {
 // ============================================================================================
 const f1 = (v, d) => (isNum(v) ? v.toFixed(d == null ? 1 : d) : (v === OPEN ? 'open' : v === SHORT ? 'shorted' : '–'));
 function stateText(st, msg) {
-  return { on: '<span class="okc">Connected</span>', off: 'Not connected', connecting: '<span class="warnc">Connecting…</span>', retry: '<span class="warnc">Reconnecting…</span>', weak: '<span class="warnc">Weak signal</span>', crit: '<span class="critc">Not available</span>' }[st] + (msg ? ' <span class="dim">(' + esc(msg) + ')</span>' : '');
+  return { on: '<span class="okc">Connected</span>', off: 'Not connected', connecting: '<span class="warnc">Connecting…</span>', retry: '<span class="warnc">Reconnecting…</span>', weak: '<span class="warnc">Weak signal</span>', ecu: '<span class="warnc">Reader connected, no ECU</span>', crit: '<span class="critc">Not available</span>' }[st] + (msg ? ' <span class="dim">(' + esc(msg) + ')</span>' : '');
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
 function numIn(key, label, step, hint) {
@@ -928,6 +965,7 @@ function renderSheet() {
     '<p class="hint">Codes you tick as ignored (like engine-swap codes) never light the check engine symbol on the speedometer.</p></div>' +
     '<h2>Sender box wiring</h2><div class="card"><div class="grid2">' + numIn('rp', 'Pull-up ohms', '1') + numIn('vcc', 'ESP32 3V3 pin, mV', '1') + '</div>' +
     '<p class="hint">Pull-up: four 1k resistors in parallel is 250 ohms. For better accuracy, measure each pull-up group and the 3V3 pin with a meter and enter the real numbers.</p></div>' +
+    '<h2>Connection log</h2><div class="card"><pre id="logBox" class="mono logbox"></pre><div class="row" style="margin-top:8px"><button id="bLog" type="button">Copy log</button></div><p class="hint">If a reader keeps dropping, copy this and send it to Claude.</p></div>' +
     '<h2>Display</h2><div class="card"><div class="row"><button id="bDemo" type="button">' + (demo ? 'Stop demo' : 'Demo needles') + '</button><button id="bFace" type="button">' + (S.face === 'day' ? 'Night face' : 'Day face') + '</button></div></div>';
   p.querySelectorAll('[data-key]').forEach((e) => e.addEventListener('change', () => {
     const k = e.dataset.key;
@@ -947,6 +985,8 @@ function renderSheet() {
   on('#cT1', () => tpt('tA')); on('#cT2', () => tpt('tB'));
   on('#bTrip', () => { S.tripA = 0; save(); toast('Trip reset'); });
   on('#bCodes', () => { if (L.obd.state !== 'on') { toast('Connect the OBD reader first', true); return; } Obd.readCodes(); });
+  const lb = $('#logBox'); lb.textContent = LOG.join('\n'); lb.scrollTop = lb.scrollHeight;
+  on('#bLog', async () => { try { await navigator.clipboard.writeText(LOG.join('\n')); toast('Log copied'); } catch (e) { const r = document.createRange(); r.selectNodeContents(lb); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('Log selected, copy it from the menu'); } });
   on('#bDemo', () => { demo = !demo; renderSheet(); });
   on('#bFace', () => { S.face = S.face === 'day' ? 'night' : 'day'; save(); renderSheet(); });
   renderStatus(); renderCodes();
@@ -989,7 +1029,7 @@ function closeSheet() { $('#sheet').classList.remove('on'); }
 $('#btnSetup').addEventListener('click', openSheet);
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 $('#chipSen').addEventListener('click', () => (L.sen.state === 'off' ? Senders.pick() : openSheet()));
-$('#chipObd').addEventListener('click', () => (L.obd.state === 'off' ? openSheet() : openSheet()));
+$('#chipObd').addEventListener('click', () => openSheet());
 $('#btnLight').addEventListener('click', () => { S.face = S.face === 'day' ? 'night' : 'day'; save(); });
 $('#btnFull').addEventListener('click', async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } } catch (e) { toast('Full screen not available', true); }
