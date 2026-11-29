@@ -1,0 +1,51 @@
+# Builds the interim sender box firmware (ESP32 DevKit) and publishes the .bin for wireless updates
+# from the phone page: https://github.com/motomech/barracuda-dash/releases/latest/download/barracuda_senders.bin
+name: Sender box firmware
+
+on:
+  push:
+    branches: [main]
+    paths: ['firmware/barracuda_senders/**', '.github/workflows/senders-firmware.yml']
+  pull_request:
+    paths: ['firmware/barracuda_senders/**', '.github/workflows/senders-firmware.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core
+        run: |
+          arduino-cli config init --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.0.7
+      - name: Compile (ESP32 Dev Module, Minimal SPIFFS with OTA)
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs \
+            --output-dir out firmware/barracuda_senders
+          ls -la out
+          cp out/barracuda_senders.ino.bin barracuda_senders.bin
+          ver=$(sed -n 's/^#define FW_VERSION "\(.*\)"/\1/p' firmware/barracuda_senders/barracuda_senders.ino)
+          echo "VER=$ver" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: barracuda_senders-${{ env.VER }}
+          path: barracuda_senders.bin
+      - name: Publish release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="senders-v${VER}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" barracuda_senders.bin --clobber
+          else
+            gh release create "$tag" barracuda_senders.bin --latest \
+              --title "Sender box firmware v${VER}" \
+              --notes "Pick barracuda_senders.bin in the dash page's Setup > Sender box > Update sender box."
+          fi
