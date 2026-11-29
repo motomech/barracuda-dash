@@ -42,6 +42,7 @@ input,select{font:500 15px/1.2 var(--sans);color:var(--fg);background:var(--rais
 .chip.ok{color:#d9d4c7}
 .bar .sp{flex:1}
 .bar button{background:#0b0c0d;border-color:#2b2f34;color:#d9d4c7;min-height:34px;padding:7px 10px}
+.bar .ic.off{color:#6a665d;border-style:dashed}
 .bar .ic{width:38px;padding:0;display:grid;place-items:center}
 .bar svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 @media (max-width:420px){.chip b{display:none}.chip{padding:7px}}
@@ -115,6 +116,7 @@ table.live td.v{text-align:right;font-family:var(--mono);font-size:13px;white-sp
   <button class="chip" id="chipObd" type="button"><i></i><b>OBD</b></button>
   <span class="chip" id="chipGps"><i></i><b>GPS</b></span>
   <span class="sp"></span>
+  <button class="ic" id="btnTach" type="button" aria-label="Show or hide the tach" aria-pressed="true" title="Show or hide the tach"><svg viewBox="0 0 24 24"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4.5-5"/><circle cx="12" cy="14" r="1.2"/></svg></button>
   <button class="ic" id="btnLight" type="button" aria-label="Day or night face" title="Day or night face"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
   <button class="ic" id="btnFull" type="button" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
   <button class="ic" id="btnSetup" type="button" aria-label="Setup" title="Setup"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
@@ -844,12 +846,20 @@ const Dash = (function () {
     col: { w: 1, h: 3 + 2 * GAP, at: { speedo: [0, 0, 1], tach: [0, 1 + GAP, 1], quad: [0, 2 + 2 * GAP, 1] } },
     tri: { w: 2 + GAP, h: 2 + GAP, at: { speedo: [0, 0, 1], quad: [1 + GAP, 0, 1], tach: [0.5 + GAP / 2, 1 + GAP, 1] } },
   };
+  // with the tach hidden: speedo and quad side by side, or one above the other
+  const PLANS2 = {
+    row2: { w: 2 + GAP, h: 1, at: { speedo: [0, 0, 1], quad: [1 + GAP, 0, 1] } },
+    col2: { w: 1, h: 2 + GAP, at: { speedo: [0, 0, 1], quad: [0, 1 + GAP, 1] } },
+  };
   let plan = '';
   function layout() {
     const box = $('#dash'), W = box.clientWidth - 12, H = box.clientHeight - 12;
+    const tach = S.showTach !== false, set = tach ? PLANS : PLANS2;
+    const te = $('#pvG-tach'); if (te) te.style.display = tach ? '' : 'none';
+    const tb = $('#btnTach'); if (tb) { tb.classList.toggle('off', !tach); tb.setAttribute('aria-pressed', String(tach)); }
     let best = null;
-    for (const k in PLANS) {
-      const p = PLANS[k], u = Math.min(W / p.w, H / p.h);
+    for (const k in set) {
+      const p = set[k], u = Math.min(W / p.w, H / p.h);
       const area = Object.values(p.at).reduce((a, x) => a + (x[2] * u) ** 2, 0);
       if (!best || area > best.area) best = { k, p, u, area };
     }
@@ -1085,6 +1095,7 @@ $('#btnSetup').addEventListener('click', openSheet);
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 $('#chipSen').addEventListener('click', () => (L.sen.state === 'off' ? Senders.pick() : openSheet()));
 $('#chipObd').addEventListener('click', () => openSheet());
+$('#btnTach').addEventListener('click', () => { S.showTach = S.showTach === false; save(); Dash.layout(); toast(S.showTach ? 'Tach shown' : 'Tach hidden. Tap the button again to bring it back.'); });
 $('#btnLight').addEventListener('click', () => { S.faceMode = isNight() ? 'day' : 'night'; nightAt = 0; save(); toast(S.faceMode === 'day' ? 'Day face. Auto is in Setup, Lighting.' : 'Night face. Auto is in Setup, Lighting.'); });
 $('#btnFull').addEventListener('click', async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } } catch (e) { toast('Full screen not available', true); }
