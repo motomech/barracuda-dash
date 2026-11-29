@@ -109,6 +109,7 @@ table.live td.v{text-align:right;font-family:var(--mono);font-size:13px;white-sp
 .code{display:flex;align-items:center;gap:10px;font-family:var(--mono)}
 .code label{display:flex;align-items:center;gap:6px;font:500 13px var(--sans);color:var(--muted);margin-left:auto}
 .code input{width:auto;min-height:0}
+.ign{margin-top:10px}.ign summary{cursor:pointer;color:var(--muted);font:500 13px var(--sans);padding:4px 0}.ign .codes{margin-top:6px}
 .toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom,0px));transform:translateX(-50%) translateY(30px);opacity:0;transition:.2s;background:#1d2024;color:#efebe1;border:1px solid #2b2f34;border-radius:10px;padding:10px 14px;z-index:40;font-size:14px;max-width:calc(100% - 32px)}
 .toast.on{opacity:1;transform:translateX(-50%)}
 .toast.err{border-color:#ff5446}
@@ -1103,7 +1104,7 @@ function renderSheet() {
     '<p class="hint">Double-tap the speedometer to reset the trip too.</p></div>' +
     '<h2>Warnings</h2><div class="card"><div class="grid2">' + numIn('redline', 'Redline rpm', '100') + numIn('lowFuel', 'Low fuel %') + numIn('lowOil', 'Low oil psi (engine running)') + numIn('hotF', 'Hot coolant °F') + numIn('lowV', 'Low volts (engine running)') + '</div></div>' +
     '<h2>Trouble codes</h2><div class="card"><div id="codes"></div><div class="row" style="margin-top:8px"><button id="bCodes" type="button">Read codes now</button></div>' +
-    '<p class="hint">Codes you tick as ignored (like engine-swap codes) never light the check engine symbol on the speedometer.</p></div>' +
+    '<p class="hint">Tick Ignore on a code that means nothing (like engine-swap codes): it moves under Ignored and never lights the check engine symbol on the speedometer. Untick it there to bring it back.</p></div>' +
     '<h2>Sender box wiring</h2><div class="card"><div class="grid2">' + numIn('rp', 'Pull-up ohms', '1') + numIn('vcc', 'ESP32 3V3 pin, mV', '1') + '</div>' +
     '<p class="hint">Pull-up: four 1k resistors in parallel is 250 ohms. For better accuracy, measure each pull-up group and the 3V3 pin with a meter and enter the real numbers.</p></div>' +
     '<h2>Connection log</h2><div class="card"><pre id="logBox" class="mono logbox"></pre><div class="row" style="margin-top:8px"><button id="bLog" type="button">Copy log</button></div><p class="hint">If a reader keeps dropping, copy this and send it to Claude.</p></div>' +
@@ -1161,14 +1162,22 @@ function renderLive() {
   if (t.innerHTML !== h) t.innerHTML = h;
 }
 setInterval(renderLive, 500);
+let ignOpen = false;
 function renderCodes() {
   const box = $('#codes'); if (!box) return;
   const c = L.obd.codes;
-  if (c == null) { box.innerHTML = '<p class="hint" style="margin:0">Not read yet.</p>'; return; }
-  if (!c.length) { box.innerHTML = '<p class="st okc" style="margin:0">No stored codes.</p>'; return; }
-  box.innerHTML = '<div class="codes">' + c.map((x) => '<div class="code"><b>' + x + '</b><label><input type="checkbox" data-ign="' + x + '"' + (S.ignore.includes(x) ? ' checked' : '') + '>Ignore</label></div>').join('') + '</div>';
+  const row = (x, ign) => '<div class="code"><b>' + x + '</b><label><input type="checkbox" data-ign="' + x + '"' + (ign ? ' checked' : '') + '>Ignore</label></div>';
+  const live = c == null ? null : c.filter((x) => !S.ignore.includes(x));
+  let h = c == null ? '<p class="hint" style="margin:0">Not read yet.</p>'
+    : !live.length ? '<p class="st okc" style="margin:0">No codes' + (c.length ? ' except ignored ones' : ' stored') + '.</p>'
+    : '<div class="codes">' + live.map((x) => row(x, false)).join('') + '</div>';
+  // ignored codes stay out of the list, tucked under a closed "Ignored" line (untick to bring one back)
+  if (S.ignore.length) h += '<details class="ign"' + (ignOpen ? ' open' : '') + '><summary>Ignored (' + S.ignore.length + ')</summary><div class="codes">' +
+    S.ignore.map((x) => row(x, true)).join('') + '</div></details>';
+  box.innerHTML = h;
+  const d = box.querySelector('details'); if (d) d.addEventListener('toggle', () => { ignOpen = d.open; });
   box.querySelectorAll('[data-ign]').forEach((e) => e.addEventListener('change', () => {
-    const k = e.dataset.ign; S.ignore = S.ignore.filter((x) => x !== k); if (e.checked) S.ignore.push(k); save();
+    const k = e.dataset.ign; S.ignore = S.ignore.filter((x) => x !== k); if (e.checked) S.ignore.push(k); save(); renderCodes();
   }));
 }
 function openSheet() { renderSheet(); $('#sheet').classList.add('on'); }
