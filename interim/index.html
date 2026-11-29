@@ -726,8 +726,9 @@ function dist(a, b) {
 const GL = { odo: NaN, v: '', t: 0 };
 const glLinked = () => GL.t > 0 && now() - GL.t < 60000;
 window.bxGarage = (o) => {
-  const odo = o && Number(o.odo);
-  if (!isFinite(odo) || odo < 0) return;
+  if (!o || o.odo == null || o.odo === '') return;   // Garage Log has no vehicle linked: keep ours
+  const odo = Number(o.odo);
+  if (!isFinite(odo) || odo <= 0) return;
   if (!glLinked()) log('Garage Log: odometer linked' + (o.v ? ' (' + o.v + ')' : '') + ', ' + odo.toFixed(1) + ' mi');
   GL.odo = odo; GL.v = (o && o.v) || ''; GL.t = now();
   S.odo = odo; save();
