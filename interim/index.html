@@ -438,6 +438,7 @@ function readings() {
 // Bluetooth LE helper with automatic reconnect
 // ============================================================================================
 const SEN_SVC = '6b1a0001-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_DATA = '6b1a0002-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
+const SEN_OTA = '6b1a0003-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_VER = '6b1a0004-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
 
 const Senders = {
   dev: null, want: false,
@@ -462,7 +463,10 @@ const Senders = {
     L.sen.state = 'connecting'; ui();
     try {
       const srv = await this.dev.gatt.connect();
-      const ch = await (await srv.getPrimaryService(SEN_SVC)).getCharacteristic(SEN_DATA);
+      const svc = await srv.getPrimaryService(SEN_SVC); this.svc = svc;
+      const ch = await svc.getCharacteristic(SEN_DATA);
+      L.sen.ver = '';
+      try { L.sen.ver = new TextDecoder().decode(await (await svc.getCharacteristic(SEN_VER)).readValue()); } catch (e) { L.sen.ver = '1.0 (no wireless updates)'; }
       ch.addEventListener('characteristicvaluechanged', (e) => onSenderPacket(e.target.value));
       await ch.startNotifications();
       L.sen.state = 'on'; ui(); toast('Sender box connected'); log('Senders: connected');
@@ -472,6 +476,55 @@ const Senders = {
     }
   },
   stop() { this.want = false; try { this.dev && this.dev.gatt.disconnect(); } catch (e) {} L.sen.state = 'off'; ui(); },
+
+  // Wireless firmware update: sends the Arduino "Export Compiled Binary" .bin over Bluetooth.
+  busy: false,
+  async update(file) {
+    const say = (t) => { const e = $('#otaSt'); if (e) e.textContent = t; };
+    if (this.busy) return;
+    if (L.sen.state !== 'on' || !this.svc) { toast('Connect the sender box first', true); return; }
+    const bin = new Uint8Array(await file.arrayBuffer());
+    if (bin.length < 1024 || bin[0] !== 0xE9) { toast('That is not an ESP32 app .bin (use barracuda_senders.ino.bin)', true); return; }
+    let ota;
+    try { ota = await this.svc.getCharacteristic(SEN_OTA); } catch (e) { toast('This sender box firmware has no wireless updates. Load v1.1 over USB once.', true); return; }
+    this.busy = true;
+    let waiter = null, failed = null;
+    const onNote = (e) => {
+      const v = new Uint8Array(e.target.value.buffer);
+      if (v[1] === 0xee) failed = 'box refused step ' + v[0];
+      if (waiter && waiter.cmd === v[0]) { const w = waiter; waiter = null; w.res(v[1]); }
+    };
+    const reply = (cmd, ms) => new Promise((res) => { waiter = { cmd, res }; setTimeout(() => { if (waiter && waiter.cmd === cmd) { waiter = null; res(-1); } }, ms); });
+    try {
+      ota.addEventListener('characteristicvaluechanged', onNote);
+      await ota.startNotifications();
+      const n = bin.length, start = new Uint8Array(5);
+      start[0] = 1; new DataView(start.buffer).setUint32(1, n, true);
+      const r1 = reply(1, 15000); await ota.writeValueWithResponse(start);
+      if ((await r1) !== 0) throw new Error('box could not start the update');
+      log('Senders: update started, ' + n + ' bytes');
+      const CH = 500, t0 = now();
+      for (let i = 0; i < n; i += CH) {
+        if (failed) throw new Error(failed);
+        const part = bin.subarray(i, Math.min(n, i + CH)), pkt = new Uint8Array(part.length + 1);
+        pkt[0] = 2; pkt.set(part, 1);
+        await ota.writeValueWithResponse(pkt);
+        if ((i / CH) % 20 === 0) say('Sending ' + Math.round(100 * i / n) + '%');
+      }
+      say('Checking…');
+      const r3 = reply(3, 20000); await ota.writeValueWithResponse(new Uint8Array([3]));
+      if ((await r3) !== 0) throw new Error(failed || 'the box rejected the file (old firmware still running)');
+      say('Done in ' + Math.round((now() - t0) / 1000) + ' s. The box is restarting and will reconnect.');
+      log('Senders: update done, restarting'); toast('Sender box updated');
+    } catch (e) {
+      say('Update failed: ' + e.message + '. The old firmware keeps running.');
+      log('Senders: update failed: ' + e.message);
+      try { await ota.writeValueWithResponse(new Uint8Array([4])); } catch (x) {}
+    } finally {
+      try { ota.removeEventListener('characteristicvaluechanged', onNote); } catch (x) {}
+      this.busy = false;
+    }
+  },
 };
 function onSenderPacket(dv) {
   if (dv.byteLength < 8) return;
@@ -1024,7 +1077,10 @@ function renderSheet() {
   p.innerHTML =
     '<div class="phead"><h1>SETUP</h1><button class="sm" id="shClose" type="button">Done</button></div>' +
     '<h2>Connections</h2>' +
-    '<div class="card"><p class="st"><b>Sender box</b> · <span id="stSen"></span></p><div class="row"><button class="pri" id="bSen" type="button">Connect sender box</button><button id="bSenOff" type="button">Disconnect</button></div></div>' +
+    '<div class="card"><p class="st"><b>Sender box</b> · <span id="stSen"></span></p><div class="row"><button class="pri" id="bSen" type="button">Connect sender box</button><button id="bSenOff" type="button">Disconnect</button></div>' +
+      '<p class="hint">Firmware: <span id="senVer">-</span></p>' +
+      '<div class="row"><label class="f" style="flex:1">Update sender box (.bin)<input type="file" id="otaFile" accept=".bin,application/octet-stream"></label></div>' +
+      '<p class="hint" id="otaSt">In the Arduino IDE: Sketch, Export Compiled Binary, then pick barracuda_senders.ino.bin here. Keep the phone next to the car until it says Done (about a minute).</p></div>' +
     '<div class="card"><p class="st"><b>OBD reader</b> · <span id="stObd"></span></p><div class="row"><button class="pri" id="bObdC" type="button">Classic reader (Veepeak)</button><button id="bObdB" type="button">BLE reader</button><button id="bObdOff" type="button">Disconnect</button></div>' +
     '<p class="hint">Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. Force-stop other OBD apps (Car Scanner, Torque) first: the reader takes one connection at a time, and a background app will steal it back. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p></div>' +
     '<div class="card"><p class="st"><b>GPS</b> · <span id="stGps"></span></p><button id="bGps" type="button">Start GPS</button></div>' +
@@ -1063,8 +1119,9 @@ function renderSheet() {
     const k = e.dataset.rng; S[k] = +e.value; const v = p.querySelector('[data-rv="' + k + '"]'); if (v) v.textContent = e.value + '%'; save();
   }));
   p.querySelectorAll('input[type=color]').forEach((e) => e.addEventListener('input', () => { S[e.dataset.key] = e.value; save(); }));
-  const on = (id, fn) => $(id).addEventListener('click', fn);
+  const on = (id, fn, ev) => $(id).addEventListener(ev || 'click', fn);
   on('#shClose', closeSheet);
+  on('#otaFile', (e) => { const f = e.target.files && e.target.files[0]; if (f) Senders.update(f); e.target.value = ''; }, 'change');
   on('#bSen', () => Senders.pick()); on('#bSenOff', () => Senders.stop());
   on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => Obd.stop());
   on('#bGps', () => Gps.start());
@@ -1084,6 +1141,7 @@ function renderSheet() {
 function renderStatus() {
   const set = (id, h) => { const e = $(id); if (e && e.innerHTML !== h) e.innerHTML = h; };
   set('#stSen', stateText(L.sen.state, L.sen.state === 'on' ? L.sen.name : ''));
+  set('#senVer', L.sen.state === 'on' ? (L.sen.ver || '?') : '-');
   set('#stObd', stateText(L.obd.state, L.obd.state === 'on' ? L.obd.kind + (L.obd.proto ? ', ' + L.obd.proto : '') : L.obd.msg));
   set('#stGps', stateText(L.gps.state, isNum(L.gps.acc) ? '±' + Math.round(L.gps.acc) + ' m' : L.gps.msg));
 }
