@@ -388,7 +388,9 @@ function toast(msg, isErr) { const t = $('#toast'); t.textContent = msg; t.class
 const OPEN = 'open', SHORT = 'short';
 function senderOhm(mv) {
   if (!isNum(mv)) return NaN;
-  if (mv >= S.vcc - 40) return OPEN;     // wire off or sender open
+  // wire off or sender open. The ESP32 ADC tops out near 3.1 V, below the 3.3 V an open input sits at,
+  // so anything over 2.5 V (about 780 ohms with the 248 pull-up, far above any gauge sender) counts as open.
+  if (mv >= Math.min(S.vcc - 40, 2500)) return OPEN;
   if (mv < 4) return SHORT;
   return S.rp * mv / (S.vcc - mv);
 }
