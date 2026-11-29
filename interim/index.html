@@ -720,6 +720,18 @@ function dist(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 // distance: add up the shown speed four times a second (below 1.5 mph counts as stopped)
+// Garage Log is the master odometer (Ron, 2026-11-29). On the tablet, Ride Deck passes each trip
+// write from Garage Log to window.bxGarage({odo, mi, v}). Each one replaces the page's odometer;
+// between writes the page keeps adding GPS miles so the drum moves smoothly, then snaps to Garage Log.
+const GL = { odo: NaN, v: '', t: 0 };
+const glLinked = () => GL.t > 0 && now() - GL.t < 60000;
+window.bxGarage = (o) => {
+  const odo = o && Number(o.odo);
+  if (!isFinite(odo) || odo < 0) return;
+  if (!glLinked()) log('Garage Log: odometer linked' + (o.v ? ' (' + o.v + ')' : '') + ', ' + odo.toFixed(1) + ' mi');
+  GL.odo = odo; GL.v = (o && o.v) || ''; GL.t = now();
+  S.odo = odo; save();
+};
 let lastTick = now();
 setInterval(() => {
   const t = now(), dt = (t - lastTick) / 1000; lastTick = t;
@@ -1015,7 +1027,7 @@ function renderSheet() {
     '<div class="row" style="margin-top:8px"><button id="cT1" type="button">Point 1 from OBD now</button><button id="cT2" type="button">Point 2 from OBD now</button></div>' +
     '<p class="hint">The sender needs two points on its curve, from its data sheet, or from the OBD coolant reading: press Point 1 with the engine cold and Point 2 once it is hot. Keep them at least 60 °F apart.</p></div>' +
     '<h2>Speed</h2><div class="card">' + selIn('srcSpeed', 'Speedometer reads from', [['auto', 'GPS, OBD if GPS is missing'], ['gps', 'GPS only'], ['obd', 'OBD only']]) +
-    '<div class="grid2" style="margin-top:8px">' + numIn('odo', 'Odometer (miles)', '0.1') + '<label class="f">Trip A<button id="bTrip" type="button">Reset trip</button></label></div>' +
+    '<div class="grid2" style="margin-top:8px">' + numIn('odo', glLinked() ? 'Odometer (from Garage Log)' : 'Odometer (miles)', '0.1') + '<label class="f">Trip A<button id="bTrip" type="button">Reset trip</button></label></div>' +
     '<p class="hint">Double-tap the speedometer to reset the trip too.</p></div>' +
     '<h2>Warnings</h2><div class="card"><div class="grid2">' + numIn('redline', 'Redline rpm', '100') + numIn('lowFuel', 'Low fuel %') + numIn('lowOil', 'Low oil psi (engine running)') + numIn('hotF', 'Hot coolant °F') + numIn('lowV', 'Low volts (engine running)') + '</div></div>' +
     '<h2>Trouble codes</h2><div class="card"><div id="codes"></div><div class="row" style="margin-top:8px"><button id="bCodes" type="button">Read codes now</button></div>' +
