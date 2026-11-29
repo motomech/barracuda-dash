@@ -945,7 +945,7 @@ function renderSheet() {
     '<h2>Connections</h2>' +
     '<div class="card"><p class="st"><b>Sender box</b> · <span id="stSen"></span></p><div class="row"><button class="pri" id="bSen" type="button">Connect sender box</button><button id="bSenOff" type="button">Disconnect</button></div></div>' +
     '<div class="card"><p class="st"><b>OBD reader</b> · <span id="stObd"></span></p><div class="row"><button class="pri" id="bObdC" type="button">Classic reader (Veepeak)</button><button id="bObdB" type="button">BLE reader</button><button id="bObdOff" type="button">Disconnect</button></div>' +
-    '<p class="hint">Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p></div>' +
+    '<p class="hint">Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. Force-stop other OBD apps (Car Scanner, Torque) first: the reader takes one connection at a time, and a background app will steal it back. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p></div>' +
     '<div class="card"><p class="st"><b>GPS</b> · <span id="stGps"></span></p><button id="bGps" type="button">Start GPS</button></div>' +
     '<h2>Live readings</h2><div class="card"><table class="live" id="liveT"></table></div>' +
     '<h2>Fuel sender</h2><div class="card"><div class="grid2">' + numIn('fuelE', 'Ohms at empty') + numIn('fuelF', 'Ohms at full') + '</div>' +
