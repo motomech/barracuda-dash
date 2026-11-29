@@ -389,11 +389,14 @@ const OPEN = 'open', SHORT = 'short';
 function senderOhm(mv) {
   if (!isNum(mv)) return NaN;
   // wire off or sender open. The ESP32 ADC tops out near 3.1 V, below the 3.3 V an open input sits at,
-  // so anything over 2.5 V (about 780 ohms with the 248 pull-up, far above any gauge sender) counts as open.
-  if (mv >= Math.min(S.vcc - 40, 2500)) return OPEN;
+  // so anything over 3.05 V counts as open (about 3000 ohms with the 248 pull-up: a cold temp sender
+  // can read well over 1000 ohms, so the line can't be lower).
+  if (mv >= Math.min(vccMv() - 40, 3050)) return OPEN;
   if (mv < 4) return SHORT;
-  return S.rp * mv / (S.vcc - mv);
+  return S.rp * mv / (vccMv() - mv);
 }
+// the 3V3 setting in mV; a value typed in volts (3.28) is taken as volts
+function vccMv() { const v = +S.vcc; return v > 0 && v < 10 ? v * 1000 : v > 0 ? v : 3300; }
 function fuelPct(r) {
   if (!isNum(r) || !isNum(S.fuelE) || !isNum(S.fuelF) || S.fuelE === S.fuelF) return NaN;
   return 100 * Math.max(0, Math.min(1.05, (S.fuelE - r) / (S.fuelE - S.fuelF)));
@@ -1100,6 +1103,9 @@ function renderSheet() {
     '<h2>Temperature</h2><div class="card">' + selIn('srcTemp', 'Temperature gauge reads from', [['auto', 'OBD, sender if OBD is missing'], ['obd', 'OBD only'], ['sender', 'Sender only']]) +
     '<div class="grid2" style="margin-top:8px">' + numIn('tAo', 'Point 1 ohms') + numIn('tAf', 'Point 1 °F') + numIn('tBo', 'Point 2 ohms') + numIn('tBf', 'Point 2 °F') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cT1" type="button">Point 1 from OBD now</button><button id="cT2" type="button">Point 2 from OBD now</button></div>' +
+    '<h3 style="margin:14px 0 4px;font:600 14px var(--sans)">Learn the sender from OBD</h3><div id="learnBox"></div>' +
+    '<div class="row" style="margin-top:8px"><button id="bLearn" type="button">Start learning</button><button id="bLearnUse" type="button">Use the learned curve</button><button id="bLearnClr" type="button">Clear points</button></div>' +
+    '<p class="hint">Start with a cold engine, sender box and OBD connected, press Start learning and let it idle up to full temperature. Each time the OBD coolant temperature moves 2 °F the page saves the sender\'s ohms next to it. Then press Use the learned curve.</p>' +
     '<p class="hint">The sender needs two points on its curve, from its data sheet, or from the OBD coolant reading: press Point 1 with the engine cold and Point 2 once it is hot. Keep them at least 60 °F apart.</p></div>' +
     '<h2>Speed</h2><div class="card">' + selIn('srcSpeed', 'Speedometer reads from', [['auto', 'GPS, OBD if GPS is missing'], ['gps', 'GPS only'], ['obd', 'OBD only']]) +
     '<div class="grid2" style="margin-top:8px">' + numIn('odo', glLinked() ? 'Odometer (from Garage Log)' : 'Odometer (miles)', '0.1') + '<label class="f">Trip A<button id="bTrip" type="button">Reset trip</button></label></div>' +
@@ -1136,6 +1142,10 @@ function renderSheet() {
   on('#cFuelF', () => { const r = cap(0); if (r != null) { S.fuelF = r; save(); renderSheet(); toast('Full set: ' + r + ' ohms'); } });
   on('#cOil0', () => { const r = cap(1); if (r != null) { S.oil0 = r; save(); renderSheet(); toast('0 psi set: ' + r + ' ohms'); } });
   const tpt = (a) => { const r = cap(2); if (r == null) return; const t = readings().obdCool; if (!isNum(t)) { toast('No OBD coolant reading', true); return; } S[a + 'o'] = r; S[a + 'f'] = Math.round(t); save(); renderSheet(); toast('Point set: ' + r + ' ohms at ' + Math.round(t) + ' °F'); };
+  on('#bLearn', () => { Learn.on = !Learn.on; Learn.lastF = NaN; renderLearn(); toast(Learn.on ? 'Learning: let the engine warm up' : 'Learning stopped'); });
+  on('#bLearnUse', () => Learn.use());
+  on('#bLearnClr', () => { S.tLearn = []; save(); renderLearn(); });
+  renderLearn();
   on('#cT1', () => tpt('tA')); on('#cT2', () => tpt('tB'));
   on('#bTrip', () => { S.tripA = 0; save(); toast('Trip reset'); });
   on('#bCodes', () => { if (L.obd.state !== 'on') { toast('Connect the OBD reader first', true); return; } Obd.readCodes(); });
@@ -1164,6 +1174,54 @@ function renderLive() {
   if (t.innerHTML !== h) t.innerHTML = h;
 }
 setInterval(renderLive, 500);
+
+// ---------------- temp sender learning: pair the sender's ohms with the OBD coolant temperature ----------------
+// Each pair goes in S.tLearn as [ohms, deg F]. A thermistor follows ln R = a + b / T (kelvin), so a straight-line
+// fit of ln R against 1/T over the warm-up gives the sender's own curve, whatever its part number.
+const Learn = {
+  on: false, lastF: NaN, lastT: 0,
+  tick() {
+    if (!this.on) return;
+    const r = readings(), R = r.R[2], F = r.obdCool;
+    if (!isNum(R) || !isNum(F) || R <= 0) return;
+    const t = now();
+    if (Math.abs(F - this.lastF) < 2 && t - this.lastT < 30000) return;   // a new point every 2 °F, or every 30 s
+    this.lastF = F; this.lastT = t;
+    S.tLearn = (S.tLearn || []).concat([[Math.round(R * 10) / 10, Math.round(F)]]).slice(-200); save();
+    renderLearn();
+  },
+  fit() {
+    const pts = (S.tLearn || []).filter(([R, F]) => R > 0 && isNum(F));
+    if (pts.length < 4) return null;
+    const K = (f) => (f - 32) * 5 / 9 + 273.15;
+    const xs = pts.map(([, F]) => 1 / K(F)), ys = pts.map(([R]) => Math.log(R));
+    const n = xs.length, mx = xs.reduce((a, b) => a + b) / n, my = ys.reduce((a, b) => a + b) / n;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < n; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2; }
+    if (sxx <= 0 || syy <= 0) return null;
+    const b = sxy / sxx, a = my - b * mx, r2 = (sxy * sxy) / (sxx * syy);
+    const Fs = pts.map(([, F]) => F), lo = Math.min(...Fs), hi = Math.max(...Fs);
+    const ohmAt = (f) => Math.exp(a + b / K(f));
+    return { n, lo, hi, r2, b, ohmAt };
+  },
+  use() {
+    const f = this.fit();
+    if (!f || f.hi - f.lo < 40) { toast('Need at least 4 points spread over 40 °F. Keep learning while the engine warms up.', true); return; }
+    if (f.b <= 0) { toast('Ohms are not dropping as it warms: check the temp sender wiring', true); return; }
+    S.tAf = f.lo; S.tAo = Math.round(f.ohmAt(f.lo) * 10) / 10; S.tBf = f.hi; S.tBo = Math.round(f.ohmAt(f.hi) * 10) / 10;
+    save(); renderSheet(); toast('Temp sender curve set from ' + f.n + ' points');
+  },
+};
+setInterval(() => Learn.tick(), 1000);
+function renderLearn() {
+  const box = $('#learnBox'); if (!box) return;
+  const pts = S.tLearn || [], f = Learn.fit();
+  let h = '<p class="st">' + (Learn.on ? '<b>Learning</b> · ' : '') + pts.length + ' points' + (pts.length ? ', ' + Math.min(...pts.map((p) => p[1])) + ' to ' + Math.max(...pts.map((p) => p[1])) + ' °F' : '') + '</p>';
+  if (f) h += '<p class="hint">Fit: ' + [100, 150, 180, 200, 220, 240].map((F) => F + ' °F ≈ ' + Math.round(f.ohmAt(F)) + ' Ω').join(' · ') + ' (match ' + Math.round(f.r2 * 100) + '%)</p>';
+  if (pts.length) h += '<table class="live">' + pts.slice(-6).reverse().map(([R, F]) => '<tr><td>' + F + ' °F (OBD)</td><td class="v">' + R + ' Ω</td></tr>').join('') + '</table>';
+  box.innerHTML = h;
+  const b = $('#bLearn'); if (b) b.textContent = Learn.on ? 'Stop learning' : 'Start learning';
+}
 let ignOpen = false;
 function renderCodes() {
   const box = $('#codes'); if (!box) return;
