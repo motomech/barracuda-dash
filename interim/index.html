@@ -68,6 +68,9 @@ input,select{font:500 15px/1.2 var(--sans);color:var(--fg);background:var(--rais
 .pv-lite.t{mix-blend-mode:multiply;background:radial-gradient(circle closest-side,color-mix(in srgb,var(--lc) var(--ctr),#000) 0%,color-mix(in srgb,var(--lc) calc(var(--ctr) + 15%),#000) 45%,var(--lc) 92%)}
 .pv-lite.g{mix-blend-mode:screen;background:radial-gradient(circle closest-side,transparent 58%,color-mix(in srgb,var(--lc) calc(var(--gl) * .35),transparent) 80%,color-mix(in srgb,var(--lc) var(--gl),transparent) 100%)}
 #dash.sun .pv-art{filter:url(#pvSun)}
+#dash.modern .pv-art{filter:url(#pvInkF)}
+input[type=range]{padding:0;min-height:32px;accent-color:#e0562b}
+input[type=color]{padding:3px;height:40px}
 @keyframes pvR{0%{fill:#ff3b2f}50%{fill:#4a1a14}100%{fill:#ff3b2f}}
 @keyframes pvY{0%{fill:#ffd21f}50%{fill:#4a3c08}100%{fill:#ffd21f}}
 .pv-fr,.pv-tr,.pv-tr *{animation:pvR .8s steps(1) infinite}.pv-fy,.pv-ty,.pv-ty *{animation:pvY .8s steps(1) infinite}
@@ -121,6 +124,7 @@ table.live td.v{text-align:right;font-family:var(--mono);font-size:13px;white-sp
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <filter id="pvSun" color-interpolation-filters="sRGB"><feMorphology operator="dilate" radius="1.3"/><feComponentTransfer><feFuncR type="linear" slope="1.3"/><feFuncG type="linear" slope="1.3"/><feFuncB type="linear" slope="1.3"/></feComponentTransfer></filter>
+  <filter id="pvInkF" color-interpolation-filters="sRGB"><feColorMatrix id="pvInk" type="matrix" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 1 0"/></filter>
 </svg>
 <script>
 // Gauge face artwork, copied unchanged from the dash simulator (same code as the firmware bitmaps).
@@ -336,7 +340,11 @@ const DEFAULTS = {
   srcSpeed: 'auto', // auto = GPS, OBD when GPS is missing | gps | obd
   redline: 5500, lowFuel: 12, lowOil: 7, hotF: 230, lowV: 11.8,
   odo: 0, tripA: 0,
-  face: 'night',    // night (lit, vintage edge glow) | day (sunlight white)
+  // lighting, the same choices as the gauges' settings app
+  faceMode: 'auto', // auto (night between sunset and sunrise, from GPS) | day | night
+  nightStyle: 'vintage', // vintage (edge-lit bulbs) | modern (markings in the light color)
+  dayStyle: 'sun',  // sun (sunlight white face) | mine (my lighting in the day too)
+  dayBright: 100, nightBright: 70,   // % of full brightness
   ignore: [],       // trouble codes that never light the check engine symbol
   lightColor: '#ece6d2', fade: 35, glow: 60,
 };
@@ -717,6 +725,30 @@ setInterval(() => {
   if (isNum(r.mph) && r.mph >= 1.5 && dt < 2) { const mi = r.mph * dt / 3600; S.odo += mi; S.tripA += mi; save(); }
 }, 250);
 
+// ---- day or night face: Auto is night from sunset to sunrise where the phone is (GPS) ----
+function sunUp(lat, lon, t) {       // the sun above the horizon (refraction allowed), NOAA-style approximation
+  const r = Math.PI / 180, d = t / 86400000 - 10957.5;
+  const g = (357.529 + 0.98560028 * d) * r, q = 280.459 + 0.98564736 * d;
+  const Lm = (q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * r, e = (23.439 - 0.00000036 * d) * r;
+  const ra = Math.atan2(Math.cos(e) * Math.sin(Lm), Math.cos(Lm)), dec = Math.asin(Math.sin(e) * Math.sin(Lm));
+  const gmst = (18.697374558 + 24.06570982441908 * d) * 15 * r, H = gmst + lon * r - ra;
+  const alt = Math.asin(Math.sin(lat * r) * Math.sin(dec) + Math.cos(lat * r) * Math.cos(dec) * Math.cos(H));
+  return alt > -0.833 * r;
+}
+let nightAt = 0, nightWas = false;
+function isNight() {
+  if (S.faceMode === 'day') return false;
+  if (S.faceMode === 'night') return true;
+  const t = Date.now();
+  if (t - nightAt < 30000) return nightWas;
+  nightAt = t;
+  const c = Gps.last && Gps.last.c;
+  if (c && isNum(c.latitude) && isNum(c.longitude)) { S.lastLat = Math.round(c.latitude * 100) / 100; S.lastLon = Math.round(c.longitude * 100) / 100; save(); }
+  if (isNum(S.lastLat) && isNum(S.lastLon)) nightWas = !sunUp(S.lastLat, S.lastLon, t);
+  else { const h = new Date(t).getHours(); nightWas = h < 7 || h >= 19; }   // no position yet: a rough guess
+  return nightWas;
+}
+
 // keep the screen on while the dash is showing
 let lock = null;
 async function keepAwake() {
@@ -836,10 +868,21 @@ const Dash = (function () {
       gw.style.transform = 'translate(' + o + 'px,' + o + 'px) scale(' + (w * SHOW[k] / SIZES[k]) + ')';
     });
   }
+  // modern night: the markings take the light color (a luminance to color matrix on the artwork)
+  function inkMatrix(hex) {
+    const n = parseInt(String(hex || '#ece6d2').slice(1), 16), r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+    const row = (c) => [0.299 * c, 0.587 * c, 0.114 * c, 0, 0].map((v) => v.toFixed(3)).join(' ');
+    return row(r) + ' ' + row(g) + ' ' + row(b) + ' 0 0 0 1 0';
+  }
   function lighting() {
-    const d = $('#dash'), sun = S.face === 'day';
-    d.classList.toggle('sun', sun); d.classList.toggle('vintage', !sun);
+    const d = $('#dash'), night = isNight();
+    const sun = !night && S.dayStyle !== 'mine', vintage = !sun && S.nightStyle !== 'modern', modern = !sun && !vintage;
+    d.classList.toggle('sun', sun); d.classList.toggle('vintage', vintage); d.classList.toggle('modern', modern);
     d.style.setProperty('--lc', S.lightColor); d.style.setProperty('--ctr', Math.round(100 - S.fade * 0.75) + '%'); d.style.setProperty('--gl', Math.round(S.glow * 0.4) + '%');
+    const m = document.getElementById('pvInk'); if (m) { const v = inkMatrix(S.lightColor); if (m.getAttribute('values') !== v) m.setAttribute('values', v); }
+    const br = Math.max(5, Math.min(100, (night ? S.nightBright : S.dayBright) || 100));
+    const f = br >= 100 ? '' : 'brightness(' + (br / 100).toFixed(2) + ')';
+    $$('.pv-lens').forEach((x) => { if (x.style.filter !== f) x.style.filter = f; });
   }
   function digits(list, v) {
     const n = list.length, s = String(Math.floor((v || 0) * 10) % Math.pow(10, n)).padStart(n, '0');
@@ -938,6 +981,9 @@ function numIn(key, label, step, hint) {
 function selIn(key, label, opts) {
   return '<label class="f">' + label + '<select data-key="' + key + '">' + opts.map(([v, t]) => '<option value="' + v + '"' + (S[key] === v ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>';
 }
+function rngIn(key, label, lo, hi) {
+  return '<label class="f" style="margin-top:8px">' + label + ' <span class="dim" data-rv="' + key + '">' + Math.round(S[key]) + '%</span><input type="range" min="' + lo + '" max="' + hi + '" step="1" data-rng="' + key + '" value="' + Math.round(S[key]) + '"></label>';
+}
 function renderSheet() {
   const p = $('#panel');
   p.innerHTML =
@@ -967,12 +1013,21 @@ function renderSheet() {
     '<h2>Sender box wiring</h2><div class="card"><div class="grid2">' + numIn('rp', 'Pull-up ohms', '1') + numIn('vcc', 'ESP32 3V3 pin, mV', '1') + '</div>' +
     '<p class="hint">Pull-up: four 1k resistors in parallel is 250 ohms. For better accuracy, measure each pull-up group and the 3V3 pin with a meter and enter the real numbers.</p></div>' +
     '<h2>Connection log</h2><div class="card"><pre id="logBox" class="mono logbox"></pre><div class="row" style="margin-top:8px"><button id="bLog" type="button">Copy log</button></div><p class="hint">If a reader keeps dropping, copy this and send it to Claude.</p></div>' +
-    '<h2>Display</h2><div class="card"><div class="row"><button id="bDemo" type="button">' + (demo ? 'Stop demo' : 'Demo needles') + '</button><button id="bFace" type="button">' + (S.face === 'day' ? 'Night face' : 'Day face') + '</button></div></div>';
+    '<h2>Lighting</h2><div class="card">' + selIn('faceMode', 'Face', [['auto', 'Auto: night from sunset to sunrise'], ['day', 'Always day'], ['night', 'Always night']]) +
+    '<div class="grid2" style="margin-top:8px">' + selIn('nightStyle', 'Night look', [['vintage', 'Vintage edge-lit'], ['modern', 'Modern']]) + selIn('dayStyle', 'Day face', [['sun', 'Sunlight white'], ['mine', 'My lighting']]) + '</div>' +
+    '<label class="f" style="margin-top:8px">Light color<input type="color" data-key="lightColor" value="' + esc(S.lightColor) + '"></label>' +
+    rngIn('glow', 'Edge glow', 0, 100) + rngIn('fade', 'Fade toward center', 0, 100) + rngIn('dayBright', 'Day brightness', 5, 100) + rngIn('nightBright', 'Night brightness', 5, 100) +
+    '<p class="hint">The light color is the bulb color for vintage and the ink color for modern. Auto uses the phone\'s position for sunset and sunrise. The moon button in the top bar flips between day and night by hand.</p>' +
+    '<div class="row" style="margin-top:8px"><button id="bDemo" type="button">' + (demo ? 'Stop demo' : 'Demo needles') + '</button></div></div>';
   p.querySelectorAll('[data-key]').forEach((e) => e.addEventListener('change', () => {
     const k = e.dataset.key;
-    if (e.tagName === 'SELECT') S[k] = e.value; else { const v = parseFloat(e.value); S[k] = isFinite(v) ? v : (k in DEFAULTS && DEFAULTS[k] != null ? DEFAULTS[k] : null); }
+    if (e.tagName === 'SELECT' || e.type === 'color') S[k] = e.value; else { const v = parseFloat(e.value); S[k] = isFinite(v) ? v : (k in DEFAULTS && DEFAULTS[k] != null ? DEFAULTS[k] : null); }
     save();
   }));
+  p.querySelectorAll('[data-rng]').forEach((e) => e.addEventListener('input', () => {
+    const k = e.dataset.rng; S[k] = +e.value; const v = p.querySelector('[data-rv="' + k + '"]'); if (v) v.textContent = e.value + '%'; save();
+  }));
+  p.querySelectorAll('input[type=color]').forEach((e) => e.addEventListener('input', () => { S[e.dataset.key] = e.value; save(); }));
   const on = (id, fn) => $(id).addEventListener('click', fn);
   on('#shClose', closeSheet);
   on('#bSen', () => Senders.pick()); on('#bSenOff', () => Senders.stop());
@@ -989,7 +1044,6 @@ function renderSheet() {
   const lb = $('#logBox'); lb.textContent = LOG.join('\n'); lb.scrollTop = lb.scrollHeight;
   on('#bLog', async () => { try { await navigator.clipboard.writeText(LOG.join('\n')); toast('Log copied'); } catch (e) { const r = document.createRange(); r.selectNodeContents(lb); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('Log selected, copy it from the menu'); } });
   on('#bDemo', () => { demo = !demo; renderSheet(); });
-  on('#bFace', () => { S.face = S.face === 'day' ? 'night' : 'day'; save(); renderSheet(); });
   renderStatus(); renderCodes();
 }
 function renderStatus() {
@@ -1031,7 +1085,7 @@ $('#btnSetup').addEventListener('click', openSheet);
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 $('#chipSen').addEventListener('click', () => (L.sen.state === 'off' ? Senders.pick() : openSheet()));
 $('#chipObd').addEventListener('click', () => openSheet());
-$('#btnLight').addEventListener('click', () => { S.face = S.face === 'day' ? 'night' : 'day'; save(); });
+$('#btnLight').addEventListener('click', () => { S.faceMode = isNight() ? 'day' : 'night'; nightAt = 0; save(); toast(S.faceMode === 'day' ? 'Day face. Auto is in Setup, Lighting.' : 'Night face. Auto is in Setup, Lighting.'); });
 $('#btnFull').addEventListener('click', async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } } catch (e) { toast('Full screen not available', true); }
   keepAwake();
