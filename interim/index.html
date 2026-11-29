@@ -728,7 +728,7 @@ const Obd = {
     if (r == null) { await sleep(500); r = await this.cmd('ATZ', 3000); }
     if (r == null) throw new Error('reader did not answer ATZ');
     log('OBD: reader says ' + (r.replace(/[\r\n]+/g, ' ').trim() || '(blank)'));
-    for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATAT1', 'ATSP0']) await this.cmd(c, 1500);
+    for (const c of ['ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATAT2', 'ATSP0']) await this.cmd(c, 1500);
   },
   async findEcu() {
     this.set(L.obd.state === 'ecu' ? 'ecu' : 'connecting', 'Looking for the ECU (key on?)');
@@ -740,15 +740,28 @@ const Obd = {
     log('OBD: ECU found' + (L.obd.proto ? ', ' + L.obd.proto : ''));
     return true;
   },
-  async q(pid, n) { const r = await this.cmd('01' + pid.toString(16).toUpperCase().padStart(2, '0'), 1500); const d = r && pidData(r, pid); return d && d.length >= n ? d : null; },
+  // A trailing "1" tells the ELM327 one answer is enough, so it replies as soon as the ECU does instead
+  // of waiting out its timeout for other modules (a big help on slow J1850). Dropped if the reader balks.
+  fast: true,
+  async q(pid, n) {
+    const base = '01' + pid.toString(16).toUpperCase().padStart(2, '0');
+    let r = await this.cmd(base + (this.fast ? '1' : ''), 1500), d = r && pidData(r, pid);
+    if (this.fast && !(d && d.length >= n)) {
+      r = await this.cmd(base, 1500); d = r && pidData(r, pid);
+      if (d && d.length >= n) { this.fast = false; log('OBD: reader ignores the fast reply option, using normal requests'); }
+    }
+    return d && d.length >= n ? d : null;
+  },
   async poll(alive) {
     let slot = 0, misses = 0, lastCodes = now() - 40000, got = 0;
     while (alive() && !this.pipe.dead) {
       let ok = false;
-      if (slot++ % 2 === 0 && this.has(0x0C)) {
+      // RPM gets 3 of every 4 requests so the tach keeps up with the pedal; the rest take turns.
+      if (slot++ % 4 !== 3 && this.has(0x0C)) {
         const d = await this.q(0x0C, 2); if (d) { L.obd.rpm = ((d[0] << 8) | d[1]) / 4; L.obd.rpmT = now(); ok = true; }
       } else {
-        const k = (slot >> 1) % 3;
+        let k = (slot >> 2) % 3;
+        if (k === 1 && S.srcSpeed !== 'obd' && now() - L.gps.t < FRESH_GPS) k = 0;   // GPS has the speed: skip OBD speed
         if (k === 0 && this.has(0x05)) { const d = await this.q(0x05, 1); if (d) { L.obd.cool = (d[0] - 40) * 9 / 5 + 32; L.obd.coolT = now(); ok = true; } }
         else if (k === 1 && this.has(0x0D)) { const d = await this.q(0x0D, 1); if (d) { L.obd.mph = d[0] * 0.621371; L.obd.mphT = now(); ok = true; } }
         else { const r = await this.cmd('ATRV', 1500), m = r && /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); ok = true; } }
