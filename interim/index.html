@@ -66,7 +66,8 @@ input,select{font:500 15px/1.2 var(--sans);color:var(--fg);background:var(--rais
 .pv-n{filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.6))}
 .pv-lite{position:absolute;inset:0;border-radius:50%;pointer-events:none;display:none}
 #dash.vintage .pv-lite{display:block}
-.pv-lite.t{mix-blend-mode:multiply;background:radial-gradient(circle closest-side,color-mix(in srgb,var(--lc) var(--ctr),#000) 0%,color-mix(in srgb,var(--lc) calc(var(--ctr) + 15%),#000) 45%,var(--lc) 92%)}
+/* fade only: a neutral falloff so the numbers and ticks stay white; the light color is only in the glow */
+.pv-lite.t{mix-blend-mode:multiply;background:radial-gradient(circle closest-side,color-mix(in srgb,#fff var(--ctr),#000) 0%,color-mix(in srgb,#fff calc(var(--ctr) + 15%),#000) 45%,#fff 92%)}
 .pv-lite.g{mix-blend-mode:screen;background:radial-gradient(circle closest-side,transparent 58%,color-mix(in srgb,var(--lc) calc(var(--gl) * .35),transparent) 80%,color-mix(in srgb,var(--lc) var(--gl),transparent) 100%)}
 #dash.sun .pv-art{filter:url(#pvSun)}
 #dash.modern .pv-art{filter:url(#pvInkF)}
@@ -344,7 +345,7 @@ const DEFAULTS = {
   odo: 0, tripA: 0,
   // lighting, the same choices as the gauges' settings app
   faceMode: 'auto', // auto (night between sunset and sunrise, from GPS) | day | night
-  nightStyle: 'vintage', // vintage (edge-lit bulbs) | modern (markings in the light color)
+  nightStyle: 'vintage', // vintage (white markings, edge glow in the light color) | modern (markings in the light color)
   dayStyle: 'sun',  // sun (sunlight white face) | mine (my lighting in the day too)
   dayBright: 100, nightBright: 70,   // % of full brightness
   ignore: [],       // trouble codes that never light the check engine symbol
