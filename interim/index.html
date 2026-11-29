@@ -6,6 +6,9 @@
 <meta name="theme-color" content="#000000">
 <meta name="mobile-web-app-capable" content="yes">
 <title>Barracuda Dash</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Oswald:wght@300;400;500;600&family=Playfair+Display:wght@900&family=Cinzel:wght@700&family=Barlow:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
@@ -336,8 +339,10 @@ const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const DEFAULTS = {
   rp: 250,          // pull-up per sender, ohms (four 1k in parallel)
   vcc: 3300,        // ESP32 3V3 rail, mV (measure it and enter the real value)
-  fuelE: null, fuelF: null,          // sender ohms at empty and at full
-  oil0: null, oil80: null,           // sender ohms at 0 psi and at 80 psi (linear in between)
+  fuelE: 73, fuelF: 10,              // sender ohms at empty and at full (Ron: Mopar 73-10 ohm senders)
+  // oil sender ohms at 0, 33, 63 and 90 psi, straight lines between points. Defaults: middle of each
+  // range in the PS59 spec Ron found (0 psi 72-78 / Ron's 73, 33 psi 20-30, 63 psi 13-25, 90 psi 9-17).
+  oil0: 73, oil33: 25, oil63: 19, oil90: 13,
   tAo: null, tAf: null, tBo: null, tBf: null,   // two points on the temp sender curve: ohms, deg F
   srcTemp: 'auto',  // auto = OBD, sender when OBD is missing | obd | sender
   srcSpeed: 'auto', // auto = GPS, OBD when GPS is missing | gps | obd
@@ -353,6 +358,8 @@ const DEFAULTS = {
 };
 const S = Object.assign({}, DEFAULTS);
 try { Object.assign(S, JSON.parse(localStorage.getItem('bxInterim') || '{}')); } catch (e) {}
+for (const k of ['fuelE', 'fuelF', 'oil0']) if (S[k] == null) S[k] = DEFAULTS[k]; // blanks saved before the defaults existed
+delete S.oil80;
 let saveT = 0;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('bxInterim', JSON.stringify(S)); } catch (e) {} }, 300); }
 
@@ -388,9 +395,16 @@ function fuelPct(r) {
   if (!isNum(r) || !isNum(S.fuelE) || !isNum(S.fuelF) || S.fuelE === S.fuelF) return NaN;
   return 100 * Math.max(0, Math.min(1.05, (S.fuelE - r) / (S.fuelE - S.fuelF)));
 }
+const OIL_PSI = [0, 33, 63, 90];
+const oilPts = () => OIL_PSI.map((p) => [S['oil' + p], p]);
+const oilOk = () => oilPts().every(([o]) => isNum(o)) && oilPts().every(([o], i, a) => i === 0 || o < a[i - 1][0]);
 function oilPsi(r) {
-  if (!isNum(r) || !isNum(S.oil0) || !isNum(S.oil80) || S.oil0 === S.oil80) return NaN;
-  return Math.max(0, 80 * (r - S.oil0) / (S.oil80 - S.oil0));
+  if (!isNum(r) || !oilOk()) return NaN;
+  const a = oilPts();
+  let i = 0;
+  while (i < a.length - 2 && r < a[i + 1][0]) i++;   // segment holding r; ends extend the first/last line
+  const [o1, p1] = a[i], [o2, p2] = a[i + 1];
+  return Math.max(0, p1 + (p2 - p1) * (r - o1) / (o2 - o1));
 }
 // thermistor through two points: ln R is linear in 1/T (kelvin)
 function tempF(r) {
@@ -427,6 +441,7 @@ function readings() {
 // Bluetooth LE helper with automatic reconnect
 // ============================================================================================
 const SEN_SVC = '6b1a0001-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_DATA = '6b1a0002-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
+const SEN_OTA = '6b1a0003-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_VER = '6b1a0004-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
 
 const Senders = {
   dev: null, want: false,
@@ -451,7 +466,10 @@ const Senders = {
     L.sen.state = 'connecting'; ui();
     try {
       const srv = await this.dev.gatt.connect();
-      const ch = await (await srv.getPrimaryService(SEN_SVC)).getCharacteristic(SEN_DATA);
+      const svc = await srv.getPrimaryService(SEN_SVC); this.svc = svc;
+      const ch = await svc.getCharacteristic(SEN_DATA);
+      L.sen.ver = '';
+      try { L.sen.ver = new TextDecoder().decode(await (await svc.getCharacteristic(SEN_VER)).readValue()); } catch (e) { L.sen.ver = '1.0 (no wireless updates)'; }
       ch.addEventListener('characteristicvaluechanged', (e) => onSenderPacket(e.target.value));
       await ch.startNotifications();
       L.sen.state = 'on'; ui(); toast('Sender box connected'); log('Senders: connected');
@@ -461,6 +479,55 @@ const Senders = {
     }
   },
   stop() { this.want = false; try { this.dev && this.dev.gatt.disconnect(); } catch (e) {} L.sen.state = 'off'; ui(); },
+
+  // Wireless firmware update: sends the Arduino "Export Compiled Binary" .bin over Bluetooth.
+  busy: false,
+  async update(file) {
+    const say = (t) => { const e = $('#otaSt'); if (e) e.textContent = t; };
+    if (this.busy) return;
+    if (L.sen.state !== 'on' || !this.svc) { toast('Connect the sender box first', true); return; }
+    const bin = new Uint8Array(await file.arrayBuffer());
+    if (bin.length < 1024 || bin[0] !== 0xE9) { toast('That is not an ESP32 app .bin (use barracuda_senders.ino.bin)', true); return; }
+    let ota;
+    try { ota = await this.svc.getCharacteristic(SEN_OTA); } catch (e) { toast('This sender box firmware has no wireless updates. Load v1.1 over USB once.', true); return; }
+    this.busy = true;
+    let waiter = null, failed = null;
+    const onNote = (e) => {
+      const v = new Uint8Array(e.target.value.buffer);
+      if (v[1] === 0xee) failed = 'box refused step ' + v[0];
+      if (waiter && waiter.cmd === v[0]) { const w = waiter; waiter = null; w.res(v[1]); }
+    };
+    const reply = (cmd, ms) => new Promise((res) => { waiter = { cmd, res }; setTimeout(() => { if (waiter && waiter.cmd === cmd) { waiter = null; res(-1); } }, ms); });
+    try {
+      ota.addEventListener('characteristicvaluechanged', onNote);
+      await ota.startNotifications();
+      const n = bin.length, start = new Uint8Array(5);
+      start[0] = 1; new DataView(start.buffer).setUint32(1, n, true);
+      const r1 = reply(1, 15000); await ota.writeValueWithResponse(start);
+      if ((await r1) !== 0) throw new Error('box could not start the update');
+      log('Senders: update started, ' + n + ' bytes');
+      const CH = 500, t0 = now();
+      for (let i = 0; i < n; i += CH) {
+        if (failed) throw new Error(failed);
+        const part = bin.subarray(i, Math.min(n, i + CH)), pkt = new Uint8Array(part.length + 1);
+        pkt[0] = 2; pkt.set(part, 1);
+        await ota.writeValueWithResponse(pkt);
+        if ((i / CH) % 20 === 0) say('Sending ' + Math.round(100 * i / n) + '%');
+      }
+      say('Checking…');
+      const r3 = reply(3, 20000); await ota.writeValueWithResponse(new Uint8Array([3]));
+      if ((await r3) !== 0) throw new Error(failed || 'the box rejected the file (old firmware still running)');
+      say('Done in ' + Math.round((now() - t0) / 1000) + ' s. The box is restarting and will reconnect.');
+      log('Senders: update done, restarting'); toast('Sender box updated');
+    } catch (e) {
+      say('Update failed: ' + e.message + '. The old firmware keeps running.');
+      log('Senders: update failed: ' + e.message);
+      try { await ota.writeValueWithResponse(new Uint8Array([4])); } catch (x) {}
+    } finally {
+      try { ota.removeEventListener('characteristicvaluechanged', onNote); } catch (x) {}
+      this.busy = false;
+    }
+  },
 };
 function onSenderPacket(dv) {
   if (dv.byteLength < 8) return;
@@ -952,7 +1019,7 @@ const Dash = (function () {
     const q = [];
     if (!demo) {
       if (!isNum(r.fuel)) q.push(L.sen.state !== 'on' ? 'NO SENDERS' : !isNum(S.fuelE) || !isNum(S.fuelF) ? 'FUEL NOT SET UP' : 'FUEL SENDER ' + String(r.R[0]).toUpperCase());
-      else if (!isNum(r.oil)) q.push(!isNum(S.oil0) || !isNum(S.oil80) ? 'OIL NOT SET UP' : 'OIL SENDER ' + String(r.R[1]).toUpperCase());
+      else if (!isNum(r.oil)) q.push(!oilOk() ? 'OIL NOT SET UP' : 'OIL SENDER ' + String(r.R[1]).toUpperCase());
       else if (!isNum(r.temp)) q.push('NO TEMP');
     }
     noData('quad', q[0] || '');
@@ -1013,7 +1080,10 @@ function renderSheet() {
   p.innerHTML =
     '<div class="phead"><h1>SETUP</h1><button class="sm" id="shClose" type="button">Done</button></div>' +
     '<h2>Connections</h2>' +
-    '<div class="card"><p class="st"><b>Sender box</b> · <span id="stSen"></span></p><div class="row"><button class="pri" id="bSen" type="button">Connect sender box</button><button id="bSenOff" type="button">Disconnect</button></div></div>' +
+    '<div class="card"><p class="st"><b>Sender box</b> · <span id="stSen"></span></p><div class="row"><button class="pri" id="bSen" type="button">Connect sender box</button><button id="bSenOff" type="button">Disconnect</button></div>' +
+      '<p class="hint">Firmware: <span id="senVer">-</span></p>' +
+      '<div class="row"><label class="f" style="flex:1">Update sender box (.bin)<input type="file" id="otaFile" accept=".bin,application/octet-stream"></label></div>' +
+      '<p class="hint" id="otaSt">In the Arduino IDE: Sketch, Export Compiled Binary, then pick barracuda_senders.ino.bin here. Keep the phone next to the car until it says Done (about a minute).</p></div>' +
     '<div class="card"><p class="st"><b>OBD reader</b> · <span id="stObd"></span></p><div class="row"><button class="pri" id="bObdC" type="button">Classic reader (Veepeak)</button><button id="bObdB" type="button">BLE reader</button><button id="bObdOff" type="button">Disconnect</button></div>' +
     '<p class="hint">Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. Force-stop other OBD apps (Car Scanner, Torque) first: the reader takes one connection at a time, and a background app will steal it back. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p></div>' +
     '<div class="card"><p class="st"><b>GPS</b> · <span id="stGps"></span></p><button id="bGps" type="button">Start GPS</button></div>' +
@@ -1021,9 +1091,9 @@ function renderSheet() {
     '<h2>Fuel sender</h2><div class="card"><div class="grid2">' + numIn('fuelE', 'Ohms at empty') + numIn('fuelF', 'Ohms at full') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cFuelE" type="button">Tank is empty now</button><button id="cFuelF" type="button">Tank is full now</button></div>' +
     '<p class="hint">Two points, straight line in between. Type the values, or press a button with the tank at that level to take the reading from the sender.</p></div>' +
-    '<h2>Oil pressure sender</h2><div class="card"><div class="grid2">' + numIn('oil0', 'Ohms at 0 psi') + numIn('oil80', 'Ohms at 80 psi') + '</div>' +
+    '<h2>Oil pressure sender</h2><div class="card"><div class="grid2">' + numIn('oil0', 'Ohms at 0 psi') + numIn('oil33', 'Ohms at 33 psi') + numIn('oil63', 'Ohms at 63 psi') + numIn('oil90', 'Ohms at 90 psi') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cOil0" type="button">Engine off: this is 0 psi</button></div>' +
-    '<p class="hint">Straight line from 0 to 80 psi. The 80 psi value comes from the sender\'s data sheet.</p></div>' +
+    '<p class="hint">Four points from the sender\'s spec (PS59: 0 psi about 73, 33 psi 20-30, 63 psi 13-25, 90 psi 9-17 ohms), straight lines in between. The filled-in values are the middle of each range. For a closer match, tee in a mechanical gauge and enter the ohms the Live readings show at those pressures. Ohms must go down as pressure goes up.</p></div>' +
     '<h2>Temperature</h2><div class="card">' + selIn('srcTemp', 'Temperature gauge reads from', [['auto', 'OBD, sender if OBD is missing'], ['obd', 'OBD only'], ['sender', 'Sender only']]) +
     '<div class="grid2" style="margin-top:8px">' + numIn('tAo', 'Point 1 ohms') + numIn('tAf', 'Point 1 °F') + numIn('tBo', 'Point 2 ohms') + numIn('tBf', 'Point 2 °F') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cT1" type="button">Point 1 from OBD now</button><button id="cT2" type="button">Point 2 from OBD now</button></div>' +
@@ -1052,8 +1122,9 @@ function renderSheet() {
     const k = e.dataset.rng; S[k] = +e.value; const v = p.querySelector('[data-rv="' + k + '"]'); if (v) v.textContent = e.value + '%'; save();
   }));
   p.querySelectorAll('input[type=color]').forEach((e) => e.addEventListener('input', () => { S[e.dataset.key] = e.value; save(); }));
-  const on = (id, fn) => $(id).addEventListener('click', fn);
+  const on = (id, fn, ev) => $(id).addEventListener(ev || 'click', fn);
   on('#shClose', closeSheet);
+  on('#otaFile', (e) => { const f = e.target.files && e.target.files[0]; if (f) Senders.update(f); e.target.value = ''; }, 'change');
   on('#bSen', () => Senders.pick()); on('#bSenOff', () => Senders.stop());
   on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => Obd.stop());
   on('#bGps', () => Gps.start());
@@ -1073,6 +1144,7 @@ function renderSheet() {
 function renderStatus() {
   const set = (id, h) => { const e = $(id); if (e && e.innerHTML !== h) e.innerHTML = h; };
   set('#stSen', stateText(L.sen.state, L.sen.state === 'on' ? L.sen.name : ''));
+  set('#senVer', L.sen.state === 'on' ? (L.sen.ver || '?') : '-');
   set('#stObd', stateText(L.obd.state, L.obd.state === 'on' ? L.obd.kind + (L.obd.proto ? ', ' + L.obd.proto : '') : L.obd.msg));
   set('#stGps', stateText(L.gps.state, isNum(L.gps.acc) ? '±' + Math.round(L.gps.acc) + ' m' : L.gps.msg));
 }
@@ -1121,6 +1193,7 @@ Dash.init();
 ui();
 Gps.start();
 Senders.remembered();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});   // installable app + works offline
 Obd.remembered();
 keepAwake();
 </script>
