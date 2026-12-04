@@ -45,6 +45,9 @@ input,select{font:500 15px/1.2 var(--sans);color:var(--fg);background:var(--rais
 .chip.ok{color:#d9d4c7}
 .bar .sp{flex:1}
 .bar button{background:#0b0c0d;border-color:#2b2f34;color:#d9d4c7;min-height:34px;padding:7px 10px}
+.bar .one{font:600 11px/1 var(--sans);letter-spacing:1px;padding:7px 10px}.bar .one.sel{border-color:#e0562b;color:#fff;background:#2a1408}
+@media (max-width:520px){.bar .one{padding:7px 6px;letter-spacing:0;font-size:10px}}
+@media (max-width:420px){.bar{gap:5px}.bar .ic{width:32px}.bar .one{padding:7px 4px}}
 .bar .ic.off{color:#6a665d;border-style:dashed}
 .bar .ic{width:38px;padding:0;display:grid;place-items:center}
 .bar svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
@@ -121,6 +124,9 @@ table.live td.v{text-align:right;font-family:var(--mono);font-size:13px;white-sp
   <button class="chip" id="chipObd" type="button"><i></i><b>OBD</b></button>
   <span class="chip" id="chipGps"><i></i><b>GPS</b></span>
   <span class="sp"></span>
+  <button class="one" data-one="speedo" type="button" aria-pressed="false" title="Speedo only">SPEEDO</button>
+  <button class="one" data-one="tach" type="button" aria-pressed="false" title="Tach only">TACH</button>
+  <button class="one" data-one="quad" type="button" aria-pressed="false" title="Quad only">QUAD</button>
   <button class="ic" id="btnTach" type="button" aria-label="Show or hide the tach" aria-pressed="true" title="Show or hide the tach"><svg viewBox="0 0 24 24"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4.5-5"/><circle cx="12" cy="14" r="1.2"/></svg></button>
   <button class="ic" id="btnLight" type="button" aria-label="Day or night face" title="Day or night face"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
   <button class="ic" id="btnFull" type="button" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
@@ -356,11 +362,15 @@ const DEFAULTS = {
   dayBright: 100, nightBright: 70,   // % of full brightness
   ignore: [],       // trouble codes that never light the check engine symbol
   lightColor: '#ece6d2', fade: 35, glow: 60,
+  view: 'all',      // gauges on screen: all | two (speedo + quad) | speedo | tach | quad
 };
 const S = Object.assign({}, DEFAULTS);
 try { Object.assign(S, JSON.parse(localStorage.getItem('bxInterim') || '{}')); } catch (e) {}
 for (const k of ['fuelE', 'fuelF', 'oil0']) if (S[k] == null) S[k] = DEFAULTS[k]; // blanks saved before the defaults existed
 delete S.oil80;
+if (S.showTach === false && S.view === 'all') S.view = 'two'; // the old hide-tach switch
+delete S.showTach;
+const VIEWS = [['all', 'All three gauges'], ['two', 'Speedo and quad'], ['speedo', 'Speedo only'], ['tach', 'Tach only'], ['quad', 'Quad only']];
 let saveT = 0;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('bxInterim', JSON.stringify(S)); } catch (e) {} }, 300); }
 
@@ -954,9 +964,12 @@ const Dash = (function () {
   let plan = '';
   function layout() {
     const box = $('#dash'), W = box.clientWidth - 12, H = box.clientHeight - 12;
-    const tach = S.showTach !== false, set = tach ? PLANS : PLANS2;
-    const te = $('#pvG-tach'); if (te) te.style.display = tach ? '' : 'none';
-    const tb = $('#btnTach'); if (tb) { tb.classList.toggle('off', !tach); tb.setAttribute('aria-pressed', String(tach)); }
+    const v = VIEWS.some((x) => x[0] === S.view) ? S.view : 'all';
+    // one gauge alone fills the screen
+    const set = v === 'all' ? PLANS : v === 'two' ? PLANS2 : { one: { w: 1, h: 1, at: { [v]: [0, 0, 1] } } };
+    ['speedo', 'tach', 'quad'].forEach((g) => { const e = $('#pvG-' + g); if (e) e.style.display = g in Object.values(set)[0].at ? '' : 'none'; });
+    const tb = $('#btnTach'); if (tb) { tb.classList.toggle('off', v === 'two'); tb.setAttribute('aria-pressed', String(v !== 'two')); }
+    document.querySelectorAll('[data-one]').forEach((b) => { const on = b.dataset.one === v; b.classList.toggle('sel', on); b.setAttribute('aria-pressed', String(on)); });
     let best = null;
     for (const k in set) {
       const p = set[k], u = Math.min(W / p.w, H / p.h);
@@ -1130,6 +1143,7 @@ function renderSheet() {
     '<p class="hint">Pull-up: four 1k resistors in parallel is 250 ohms. For better accuracy, measure each pull-up group and the 3V3 pin with a meter and enter the real numbers.</p></div>' +
     '<h2>Connection log</h2><div class="card"><pre id="logBox" class="mono logbox"></pre><div class="row" style="margin-top:8px"><button id="bLog" type="button">Copy log</button></div><p class="hint">If a reader keeps dropping, copy this and send it to Claude.</p></div>' +
     '<h2>Lighting</h2><div class="card">' + selIn('faceMode', 'Face', [['auto', 'Auto: night from sunset to sunrise'], ['day', 'Always day'], ['night', 'Always night']]) +
+    selIn('view', 'Gauges on screen', VIEWS) +
     '<div class="grid2" style="margin-top:8px">' + selIn('nightStyle', 'Night look', [['vintage', 'Vintage edge-lit'], ['modern', 'Modern']]) + selIn('dayStyle', 'Day face', [['sun', 'Sunlight white'], ['mine', 'My lighting']]) + '</div>' +
     '<label class="f" style="margin-top:8px">Light color<input type="color" data-key="lightColor" value="' + esc(S.lightColor) + '"></label>' +
     rngIn('glow', 'Edge glow', 0, 100) + rngIn('fade', 'Fade toward center', 0, 100) + rngIn('dayBright', 'Day brightness', 5, 100) + rngIn('nightBright', 'Night brightness', 5, 100) +
@@ -1139,6 +1153,7 @@ function renderSheet() {
     const k = e.dataset.key;
     if (e.tagName === 'SELECT' || e.type === 'color') S[k] = e.value; else { const v = parseFloat(e.value); S[k] = isFinite(v) ? v : (k in DEFAULTS && DEFAULTS[k] != null ? DEFAULTS[k] : null); }
     save();
+    if (k === 'view') Dash.layout();
   }));
   p.querySelectorAll('[data-rng]').forEach((e) => e.addEventListener('input', () => {
     const k = e.dataset.rng; S[k] = +e.value; const v = p.querySelector('[data-rv="' + k + '"]'); if (v) v.textContent = e.value + '%'; save();
@@ -1263,7 +1278,14 @@ $('#btnSetup').addEventListener('click', openSheet);
 $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
 $('#chipSen').addEventListener('click', () => (L.sen.state === 'off' ? Senders.pick() : openSheet()));
 $('#chipObd').addEventListener('click', () => openSheet());
-$('#btnTach').addEventListener('click', () => { S.showTach = S.showTach === false; save(); Dash.layout(); toast(S.showTach ? 'Tach shown' : 'Tach hidden. Tap the button again to bring it back.'); });
+// hide or show the tach (speedo and quad stay)
+$('#btnTach').addEventListener('click', () => {
+  S.view = S.view === 'all' ? 'two' : 'all'; save(); Dash.layout(); toast(S.view === 'all' ? 'Tach shown' : 'Tach hidden. Tap the button again to bring it back.');
+});
+// SPEEDO / TACH / QUAD: that gauge alone, full screen; tap it again for all three
+document.querySelectorAll('[data-one]').forEach((b) => b.addEventListener('click', () => {
+  const g = b.dataset.one; S.view = S.view === g ? 'all' : g; save(); Dash.layout();
+}));
 $('#btnLight').addEventListener('click', () => { S.faceMode = isNight() ? 'day' : 'night'; nightAt = 0; save(); toast(S.faceMode === 'day' ? 'Day face. Auto is in Setup, Lighting.' : 'Night face. Auto is in Setup, Lighting.'); });
 $('#btnFull').addEventListener('click', async () => {
   try { if (document.fullscreenElement) await document.exitFullscreen(); else { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } } catch (e) { toast('Full screen not available', true); }
