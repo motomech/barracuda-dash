@@ -668,8 +668,8 @@ const Obd = {
   },
   async remembered() {
     try {
-      if (S.obdKind === 'classic' && 'serial' in navigator) { const ps = await navigator.serial.getPorts(); if (ps.length) this.start({ kind: 'classic', port: ps[0] }); }
-      else if (S.obdKind === 'ble' && navigator.bluetooth && navigator.bluetooth.getDevices) { const ds = await navigator.bluetooth.getDevices(); const d = ds.find((x) => x.id === S.obdId) || null; if (d) this.start({ kind: 'ble', dev: d }); }
+      if (S.obdKind === 'classic' && 'serial' in navigator) { const ps = await navigator.serial.getPorts(); if (ps.length) this.startUnlessKeyOff({ kind: 'classic', port: ps[0] }); }
+      else if (S.obdKind === 'ble' && navigator.bluetooth && navigator.bluetooth.getDevices) { const ds = await navigator.bluetooth.getDevices(); const d = ds.find((x) => x.id === S.obdId) || null; if (d) this.startUnlessKeyOff({ kind: 'ble', dev: d }); }
     } catch (e) {}
   },
   start(src) {
@@ -677,6 +677,22 @@ const Obd = {
     S.obdKind = src.kind; if (src.dev) S.obdId = src.dev.id; save();
     L.obd.kind = src.kind === 'classic' ? 'Classic Bluetooth' : 'Bluetooth LE';
     this.run(++this.loopId);
+  },
+  // Key off (Ride Deck tells the page through window.bxKey): let go of the reader so it can go to sleep
+  // instead of answering "is the ECU there?" every few seconds. Key on picks it up again.
+  keyOff: false, parked: null,
+  startUnlessKeyOff(src) { if (this.keyOff) this.parked = src; else this.start(src); },
+  key(on) {
+    if (!on === this.keyOff) return;
+    this.keyOff = !on;
+    if (!on) {
+      if (!this.want) return;
+      this.parked = this.src; this.stop(); L.obd.msg = 'let go while the key is off'; ui();
+      log('OBD: key off, reader let go so it can sleep');
+    } else {
+      const p = this.parked; this.parked = null;
+      if (p && !this.want) { log('OBD: key on, reconnecting the reader'); this.start(p); }
+    }
   },
   stopLoop() { this.loopId++; const p = this.pipe; this.pipe = null; if (p) p.close(); },
   stop() { this.want = false; this.stopLoop(); L.obd.state = 'off'; L.obd.msg = ''; ui(); },
@@ -827,6 +843,8 @@ function dist(a, b) {
 // between writes the page keeps adding GPS miles so the drum moves smoothly, then snaps to Garage Log.
 const GL = { odo: NaN, v: '', t: 0 };
 const glLinked = () => GL.t > 0 && now() - GL.t < 60000;
+// Ride Deck calls window.bxKey(false) a while after key off and window.bxKey(true) at key on.
+window.bxKey = (on) => Obd.key(!!on);
 window.bxGarage = (o) => {
   if (!o || o.odo == null || o.odo === '') return;   // Garage Log has no vehicle linked: keep ours
   const odo = Number(o.odo);
