@@ -355,6 +355,7 @@ const DEFAULTS = {
   // oil sender ohms at 0, 33, 63 and 90 psi, straight lines between points. Defaults: middle of each
   // range in the PS59 spec Ron found (0 psi 72-78 / Ron's 73, 33 psi 20-30, 63 psi 13-25, 90 psi 9-17).
   oil0: 73, oil33: 25, oil63: 19, oil90: 13,
+  oilK: 1,          // psi scale from 'Set from real psi' (1 = the four points as typed)
   tAo: null, tAf: null, tBo: null, tBf: null,   // two points on the temp sender curve: ohms, deg F
   srcTemp: 'auto',  // auto = OBD, sender when OBD is missing | obd | sender
   srcSpeed: 'auto', // auto = GPS, OBD when GPS is missing | gps | obd
@@ -425,7 +426,18 @@ function oilPsi(r) {
   let i = 0;
   while (i < a.length - 2 && r < a[i + 1][0]) i++;   // segment holding r; ends extend the first/last line
   const [o1, p1] = a[i], [o2, p2] = a[i + 1];
-  return Math.max(0, p1 + (p2 - p1) * (r - o1) / (o2 - o1));
+  return Math.max(0, p1 + (p2 - p1) * (r - o1) / (o2 - o1)) * (S.oilK > 0 ? S.oilK : 1);
+}
+// one known pressure from a trusted gauge: keep 0 psi where it is and scale every psi so the sender's ohms
+// right now read `psi` (S.oilK, 1 = the curve as typed)
+function oilFromPsi(r, psi) {
+  const now = oilPsi(r);
+  if (!isNum(now) || now < 5) return 'The dash reads ' + f1(now, 0) + ' psi now, need at least 5 psi to scale from';
+  if (!(psi >= 5 && psi <= 150)) return 'Type the real psi (5-150)';
+  const k = S.oilK * psi / now;
+  if (!(k >= 0.3 && k <= 3)) return 'That needs a x' + k.toFixed(2) + ' scale, check the reading and the sender points';
+  S.oilK = Math.round(k * 1000) / 1000;
+  return null;
 }
 // thermistor through two points: ln R is linear in 1/T (kelvin)
 function tempF(r) {
@@ -1171,8 +1183,10 @@ function renderSheet() {
     '<h2>Fuel sender</h2><div class="card"><div class="grid2">' + numIn('fuelE', 'Ohms at empty') + numIn('fuelF', 'Ohms at full') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cFuelE" type="button">Tank is empty now</button><button id="cFuelF" type="button">Tank is full now</button></div>' +
     '<p class="hint">Two points, straight line in between. Type the values, or press a button with the tank at that level to take the reading from the sender.</p></div>' +
-    '<h2>Oil pressure sender</h2><div class="card"><div class="grid2">' + numIn('oil0', 'Ohms at 0 psi') + numIn('oil33', 'Ohms at 33 psi') + numIn('oil63', 'Ohms at 63 psi') + numIn('oil90', 'Ohms at 90 psi') + '</div>' +
+    '<h2>Oil pressure sender</h2><div class="card"><div class="grid2">' + numIn('oil0', 'Ohms at 0 psi') + numIn('oil33', 'Ohms at 33 psi') + numIn('oil63', 'Ohms at 63 psi') + numIn('oil90', 'Ohms at 90 psi') + numIn('oilK', 'Psi scale (1 = none)', '0.001') + '</div>' +
     '<div class="row" style="margin-top:8px"><button id="cOil0" type="button">Engine off: this is 0 psi</button></div>' +
+    '<div class="row" style="margin-top:8px;align-items:flex-end"><label class="f">Real oil psi now<input id="oilReal" type="number" inputmode="decimal" step="1" min="5" max="150"></label><button id="cOilP" type="button">Set from real psi</button></div>' +
+    '<p class="hint">With the engine running and a trusted gauge teed in, type what that gauge reads and press Set from real psi. The page keeps 0 psi where it is and sets the psi scale so the dash reads the same. Set the scale back to 1 to undo.</p>' +
     '<p class="hint">Four points from the sender\'s spec (PS59: 0 psi about 73, 33 psi 20-30, 63 psi 13-25, 90 psi 9-17 ohms), straight lines in between. The filled-in values are the middle of each range. For a closer match, tee in a mechanical gauge and enter the ohms the Live readings show at those pressures. Ohms must go down as pressure goes up.</p></div>' +
     '<h2>Temperature</h2><div class="card">' + selIn('srcTemp', 'Temperature gauge reads from', [['auto', 'OBD, sender if OBD is missing'], ['obd', 'OBD only'], ['sender', 'Sender only']]) +
     '<div class="grid2" style="margin-top:8px">' + numIn('tAo', 'Point 1 ohms') + numIn('tAf', 'Point 1 °F') + numIn('tBo', 'Point 2 ohms') + numIn('tBf', 'Point 2 °F') + '</div>' +
@@ -1216,6 +1230,12 @@ function renderSheet() {
   const cap = (i) => { const r = readings().R[i]; if (!isNum(r)) { toast('No sender reading (' + f1(r) + ')', true); return null; } return Math.round(r * 10) / 10; };
   on('#cFuelE', () => { const r = cap(0); if (r != null) { S.fuelE = r; save(); renderSheet(); toast('Empty set: ' + r + ' ohms'); } });
   on('#cFuelF', () => { const r = cap(0); if (r != null) { S.fuelF = r; save(); renderSheet(); toast('Full set: ' + r + ' ohms'); } });
+  on('#cOilP', () => {
+    const r = cap(1); if (r == null) return;
+    const psi = parseFloat($('#oilReal').value), was = oilPsi(readings().R[1]);
+    const err = oilFromPsi(readings().R[1], psi); if (err) { toast(err, true); return; }
+    save(); renderSheet(); toast('Oil scale x' + S.oilK + ': ' + f1(was, 0) + ' psi now reads ' + f1(oilPsi(readings().R[1]), 0) + ' psi');
+  });
   on('#cOil0', () => { const r = cap(1); if (r != null) { S.oil0 = r; save(); renderSheet(); toast('0 psi set: ' + r + ' ohms'); } });
   const tpt = (a) => { const r = cap(2); if (r == null) return; const t = readings().obdCool; if (!isNum(t)) { toast('No OBD coolant reading', true); return; } S[a + 'o'] = r; S[a + 'f'] = Math.round(t); save(); renderSheet(); toast('Point set: ' + r + ' ohms at ' + Math.round(t) + ' °F'); };
   on('#bLearn', () => { Learn.on = !Learn.on; Learn.lastF = NaN; renderLearn(); toast(Learn.on ? 'Learning: let the engine warm up' : 'Learning stopped'); });
