@@ -256,8 +256,18 @@ class OtaCb : public BLECharacteristicCallbacks {
 // ============================================================================================
 static bool isReader(const uint8_t *bda) { return readerBdaSet && memcmp(bda, readerBda, 6) == 0; }
 
+// Fast (20-40 ms) while no screen is linked, so the tablet wakes and links quickly at key on; slow
+// (0.5-1 s) once one is, which is plenty for the second screen and keeps the tablet's background
+// key-on watch from hearing it many times a second.
+// Only the main loop touches advertising; the Bluetooth callbacks just ask (advReq).
+static uint16_t advMin = 0;
+static volatile bool advReq = false;
 static void advertiseIfRoom() {
-  if (screenCount < MAX_SCREENS) BLEDevice::startAdvertising();
+  if (screenCount >= MAX_SCREENS) return;
+  BLEAdvertising *a = BLEDevice::getAdvertising();
+  uint16_t lo = screenCount ? 0x320 : 0x20, hi = screenCount ? 0x640 : 0x40;   // units of 0.625 ms
+  if (lo != advMin) { advMin = lo; a->stop(); a->setMinInterval(lo); a->setMaxInterval(hi); }
+  a->start();
 }
 
 class ServerCb : public BLEServerCallbacks {
@@ -271,7 +281,7 @@ class ServerCb : public BLEServerCallbacks {
       wakeReq = true;                  // a screen opened: get the reader back if it was let go
       Serial.printf("Screen connected (%d)\n", screenCount);
     }
-    advertiseIfRoom();                 // stay findable for the second screen
+    advReq = true;                     // stay findable for the second screen (the main loop restarts it)
   }
   void onDisconnect(BLEServer *s, esp_ble_gatts_cb_param_t *param) override {
     uint16_t id = param->disconnect.conn_id;
@@ -284,7 +294,7 @@ class ServerCb : public BLEServerCallbacks {
       Serial.printf("Screen left (%d)\n", screenCount);
       if (otaConn == (int)id) otaCancel();   // a half-sent update is thrown away; the old firmware keeps running
     }
-    advertiseIfRoom();
+    advReq = true;
   }
 };
 
@@ -394,6 +404,7 @@ static bool readerOpen(BLEAddress addr, esp_ble_addr_type_t type, const String &
   setState(ST_CONNECT, ("Connecting to " + name).c_str());
   if (!client->connect(addr, type, 10000)) { readerClose(); return false; }
   readerLinked = true;
+  client->getServices();               // look them up fresh: the library keeps the last device's list otherwise
   BLERemoteCharacteristic *rx = nullptr, *tx = nullptr;
   for (const char *u : OBD_SVCS) {
     BLERemoteService *s = client->getService(BLEUUID(u));
@@ -745,7 +756,7 @@ void setup() {
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(SVC_UUID);
   adv->setScanResponse(true);
-  BLEDevice::startAdvertising();
+  advertiseIfRoom();
   Serial.println("Barracuda Senders " FW_VERSION ": advertising");
 
   xTaskCreatePinnedToCore(obdTask, "obd", 8192, nullptr, 1, nullptr, 1);
@@ -778,7 +789,7 @@ void loop() {
   digitalWrite(PIN_LED, screenCount > 0 ? HIGH : LOW);
 
   // keep advertising while there's room for another screen (a failed connect can leave it off)
-  if (millis() - lastAdv > 5000) { lastAdv = millis(); advertiseIfRoom(); }
+  if (advReq || millis() - lastAdv > 5000) { advReq = false; lastAdv = millis(); advertiseIfRoom(); }
 
   // once a second on the USB serial monitor (115200), handy for checking the wiring on the bench
   if (millis() - lastPrint >= 1000) {
