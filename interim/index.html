@@ -359,6 +359,9 @@ const DEFAULTS = {
   tAo: null, tAf: null, tBo: null, tBf: null,   // two points on the temp sender curve: ohms, deg F
   srcTemp: 'auto',  // auto = OBD, sender when OBD is missing | obd | sender
   srcSpeed: 'auto', // auto = GPS, OBD when GPS is missing | gps | obd
+  // who talks to the OBD reader (Ron, 2026-12-06): box = the sender box (firmware 2.0+) links to it and
+  // shares the readings with every screen, so the tablet and the phone both get OBD | direct = this screen
+  obdVia: 'box',
   redline: 5500, lowFuel: 12, lowOil: 7, hotF: 230, lowV: 11.8,
   odo: 0, tripA: 0,
   // lighting, the same choices as the gauges' settings app
@@ -475,6 +478,7 @@ function readings() {
 // ============================================================================================
 const SEN_SVC = '6b1a0001-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_DATA = '6b1a0002-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
 const SEN_OTA = '6b1a0003-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_VER = '6b1a0004-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
+const SEN_INFO = '6b1a0005-9d4e-4c2b-9a1f-3e2b1d0ca7e5', SEN_CMD = '6b1a0006-9d4e-4c2b-9a1f-3e2b1d0ca7e5';
 
 const Senders = {
   dev: null, want: false,
@@ -491,7 +495,7 @@ const Senders = {
   },
   attach() {
     this.want = true; L.sen.name = this.dev.name || 'sender box';
-    if (!this.dev._bx) { this.dev._bx = 1; this.dev.addEventListener('gattserverdisconnected', () => { log('Senders: link dropped'); L.sen.state = this.want ? 'retry' : 'off'; ui(); if (this.want) setTimeout(() => this.connect(), 1500); }); }
+    if (!this.dev._bx) { this.dev._bx = 1; this.dev.addEventListener('gattserverdisconnected', () => { log('Senders: link dropped'); L.sen.state = this.want ? 'retry' : 'off'; Box.dropped(); ui(); if (this.want) setTimeout(() => this.connect(), 1500); }); }
     this.connect();
   },
   async connect() {
@@ -503,6 +507,7 @@ const Senders = {
       const ch = await svc.getCharacteristic(SEN_DATA);
       L.sen.ver = '';
       try { L.sen.ver = new TextDecoder().decode(await (await svc.getCharacteristic(SEN_VER)).readValue()); } catch (e) { L.sen.ver = '1.0 (no wireless updates)'; }
+      await Box.attach(svc);
       ch.addEventListener('characteristicvaluechanged', (e) => onSenderPacket(e.target.value));
       await ch.startNotifications();
       L.sen.state = 'on'; ui(); toast('Sender box connected'); log('Senders: connected');
@@ -567,7 +572,81 @@ function onSenderPacket(dv) {
   if (dv.byteLength < 8) return;
   L.sen.mv = [dv.getUint16(2, true), dv.getUint16(4, true), dv.getUint16(6, true)];
   L.sen.t = now();
+  Box.packet(dv);
 }
+
+// ============================================================================================
+// OBD through the sender box (box firmware 2.0+, Ron 2026-12-06). A BLE reader takes one link only,
+// so the screen that grabbed it first locked the other one out. Now the box holds the reader and adds
+// the readings to its packet (bytes 8-19), so the tablet and the phone both get OBD at once.
+// Old boxes (1.x, 8-byte packets) can't: then this screen links to the reader itself, as before.
+// ============================================================================================
+const BOX_ST = ['off', 'connecting', 'connecting', 'ecu', 'on', 'off'];
+const BOX_MSG = ['the box\'s OBD is turned off (a screen chose its own link); Setup, OBD reader, Through the sender box turns it on',
+  'sender box looking for the reader', 'sender box connecting to the reader', 'reader linked, ECU not answering (key on?)', '',
+  'no ECU for 5 min, reader asleep until key on'];
+const Box = {
+  obd: null,        // null = not known yet, true = box talks to the reader, false = old box firmware
+  st: -1, infoSeq: -1, info: null, cmdCh: null, infoCh: null, reading: false, wokeAt: 0,
+  use() { return S.obdVia !== 'direct' && this.obd === true; },
+  async attach(svc) {
+    this.cmdCh = this.infoCh = null; this.infoSeq = -1; this.st = -1;
+    try { this.infoCh = await svc.getCharacteristic(SEN_INFO); this.cmdCh = await svc.getCharacteristic(SEN_CMD); } catch (e) {}
+  },
+  dropped() { if (this.use()) { this.st = -1; Obd.set('off', 'sender box not linked'); } },
+  packet(dv) {
+    const has = dv.byteLength >= 20;
+    if (has !== this.obd) { this.obd = has; this.decided(); }
+    if (!has || S.obdVia === 'direct') return;
+    const o = L.obd, t = now(), st = dv.getUint8(8), seq = dv.getUint8(9);
+    const age = (i) => { const a = dv.getUint8(i); return a === 255 ? -1 : a * 100; };   // tenths of a second
+    let a;
+    if ((a = age(16)) >= 0) { o.rpm = dv.getUint16(10, true) / 4; o.rpmT = t - a; }
+    if ((a = age(17)) >= 0) { o.cool = (dv.getUint8(12) - 40) * 9 / 5 + 32; o.coolT = t - a; }
+    if ((a = age(18)) >= 0) { o.mph = dv.getUint8(13) * 0.621371; o.mphT = t - a; }
+    if ((a = age(19)) >= 0) { o.volts = dv.getUint16(14, true) / 100; o.voltsT = t - a; }
+    o.kind = 'Sender box' + (this.info && this.info.rd ? ' (' + this.info.rd + ')' : '');
+    if (st !== this.st) { this.st = st; log('OBD via box: ' + (st === 4 ? 'ECU answering' : BOX_MSG[st] || 'state ' + st)); }
+    Obd.set(BOX_ST[st] || 'off', st === 4 ? '' : (this.info && this.info.msg) || BOX_MSG[st] || '');
+    if (seq !== this.infoSeq) { this.infoSeq = seq; this.readInfo(); }
+  },
+  // the box's firmware is known: decide who talks to the reader
+  decided() {
+    if (this.use()) {
+      if (Obd.want || Obd.parked) { log('OBD: the sender box takes the reader now'); Obd.parked = null; Obd.stop(); }
+    } else if (this.obd === false && S.obdVia !== 'direct') {
+      log('OBD: sender box firmware ' + (L.sen.ver || '1.x') + ' can\'t talk to the reader, so this screen links to it. Update the box to 2.0.');
+      if (!Obd.want) Obd.remembered();
+    }
+    if ($('#sheet').classList.contains('on')) renderSheet();
+  },
+  async readInfo() {
+    if (this.reading || !this.infoCh) return;
+    this.reading = true;
+    try {
+      const j = JSON.parse(new TextDecoder().decode(await this.infoCh.readValue()));
+      this.info = j;
+      if (j.pr) L.obd.proto = j.pr;
+      if (j.ca >= 0) {
+        const was = JSON.stringify(L.obd.codes);
+        L.obd.codes = j.codes || []; L.obd.codesT = Date.now() - j.ca * 1000;
+        if (was !== JSON.stringify(L.obd.codes)) { log('OBD via box: codes ' + (L.obd.codes.length ? L.obd.codes.join(' ') : 'none')); if ($('#sheet').classList.contains('on')) renderCodes(); }
+      }
+      if ($('#sheet').classList.contains('on')) renderBoxObd();
+    } catch (e) { setTimeout(() => { this.infoSeq = -1; }, 3000); }   // try again in a moment
+    finally { this.reading = false; }
+  },
+  async send(c) {
+    if (!this.cmdCh) return false;
+    try { await this.cmdCh.writeValue(new TextEncoder().encode(c)); return true; }
+    catch (e) { log('OBD via box: command ' + c + ' failed: ' + e.message); return false; }
+  },
+  // key on, car moving: get the reader back if the box let it sleep
+  wake(why) {
+    if (this.st !== 5 || now() - this.wokeAt < 30000) return;
+    this.wokeAt = now(); log('OBD: ' + why + ', asking the sender box to wake the reader'); this.send('w');
+  },
+};
 
 // ============================================================================================
 // OBD: ELM327 over classic Bluetooth (Web Serial) or Bluetooth LE (Web Bluetooth)
@@ -703,6 +782,7 @@ const Obd = {
     log('OBD: ' + why);
   },
   wake(why) {
+    if (Box.use()) { Box.wake(why); return; }
     const p = this.parked; if (!p || this.want) return;
     this.parked = null;
     log('OBD: ' + why + ', reconnecting the reader'); this.start(p);
@@ -834,6 +914,7 @@ const Obd = {
     }
   },
   async readCodes() {
+    if (Box.use()) { if (await Box.send('c')) toast('Asked the sender box to read the codes'); return; }
     try { const r = await this.cmd('03', 4000); if (r == null) return; L.obd.codes = parseDtc(r); L.obd.codesT = Date.now(); if ($('#sheet').classList.contains('on')) renderCodes(); } catch (e) {}
   },
 };
@@ -856,7 +937,7 @@ const Gps = {
       }
       this.last = { c, ts: p.timestamp };
       if (isNum(mps)) { L.gps.mph = mps * 2.236936; L.gps.t = t; }
-      if (L.gps.mph > 5 && c.accuracy < 30 && Obd.parked && t - Obd.parkedAt > 60000) Obd.wake('car moving');
+      if (L.gps.mph > 5 && c.accuracy < 30) { if (Obd.parked && t - Obd.parkedAt > 60000) Obd.wake('car moving'); else if (Box.use()) Box.wake('car moving'); }
       L.gps.acc = c.accuracy; L.gps.state = c.accuracy < 30 ? 'on' : 'weak'; L.gps.msg = '';
       ui();
     }, (e) => { L.gps.state = 'crit'; L.gps.msg = e.code === 1 ? 'location permission is off' : e.message; ui(); },
@@ -1176,8 +1257,7 @@ function renderSheet() {
       '<p class="hint">Firmware: <span id="senVer">-</span></p>' +
       '<div class="row"><label class="f" style="flex:1">Update sender box (.bin)<input type="file" id="otaFile" accept=".bin,application/octet-stream"></label></div>' +
       '<p class="hint" id="otaSt">In the Arduino IDE: Sketch, Export Compiled Binary, then pick barracuda_senders.ino.bin here. Keep the phone next to the car until it says Done (about a minute).</p></div>' +
-    '<div class="card"><p class="st"><b>OBD reader</b> · <span id="stObd"></span></p><div class="row"><button id="bObdC" type="button">Classic reader (Veepeak)</button><button id="bObdB" type="button">BLE reader</button><button id="bObdOff" type="button">Disconnect</button></div>' +
-    '<p class="hint">Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. Force-stop other OBD apps (Car Scanner, Torque) first: the reader takes one connection at a time, and a background app will steal it back. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p></div>' +
+    obdCardHtml() +
     '<div class="card"><p class="st"><b>GPS</b> · <span id="stGps"></span></p><button id="bGps" type="button">Start GPS</button></div>' +
     '<h2>Live readings</h2><div class="card"><table class="live" id="liveT"></table></div>' +
     '<h2>Fuel sender</h2><div class="card"><div class="grid2">' + numIn('fuelE', 'Ohms at empty') + numIn('fuelF', 'Ohms at full') + '</div>' +
@@ -1225,7 +1305,19 @@ function renderSheet() {
   on('#shClose', closeSheet);
   on('#otaFile', (e) => { const f = e.target.files && e.target.files[0]; if (f) Senders.update(f); e.target.value = ''; }, 'change');
   on('#bSen', () => Senders.pick()); on('#bSenOff', () => Senders.stop());
-  on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => { Obd.parked = null; Obd.stop(); });
+  if ($('#bObdC')) { on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => { Obd.parked = null; Obd.stop(); }); }
+  on('#bViaBox', async () => {
+    if (S.obdVia !== 'direct') return;
+    S.obdVia = 'box'; save(); log('OBD: set to go through the sender box');
+    if (Box.obd !== false) { Obd.parked = null; Obd.stop(); }
+    await Box.send('o1'); renderSheet();
+  });
+  on('#bViaMe', async () => {
+    if (S.obdVia === 'direct') return;
+    S.obdVia = 'direct'; save(); log('OBD: set to this screen\'s own link');
+    await Box.send('o0'); L.obd.state = 'off'; L.obd.msg = ''; renderSheet();
+    setTimeout(() => { if (S.obdVia === 'direct' && !Obd.want) Obd.remembered(); }, 1500);   // give the box a moment to let go
+  });
   on('#bGps', () => Gps.start());
   const cap = (i) => { const r = readings().R[i]; if (!isNum(r)) { toast('No sender reading (' + f1(r) + ')', true); return null; } return Math.round(r * 10) / 10; };
   on('#cFuelE', () => { const r = cap(0); if (r != null) { S.fuelE = r; save(); renderSheet(); toast('Empty set: ' + r + ' ohms'); } });
@@ -1250,6 +1342,36 @@ function renderSheet() {
   on('#bDemo', () => { demo = !demo; renderSheet(); });
   renderStatus(); renderCodes();
 }
+function obdCardHtml() {
+  const via = S.obdVia !== 'direct', own = !via || Box.obd === false;
+  return '<div class="card"><p class="st"><b>OBD reader</b> · <span id="stObd"></span></p>' +
+    '<div class="row"><button id="bViaBox" type="button" class="' + (via ? 'pri' : '') + '">Through the sender box</button><button id="bViaMe" type="button" class="' + (via ? '' : 'pri') + '">This screen links to it</button></div>' +
+    (via ? '<div id="boxObd"></div>' + (Box.obd === false ? '' : '<p class="hint">The sender box (firmware 2.0 or newer) links to the BLE reader (Vgate iCar Pro BLE) itself and shares the readings, so the tablet and the phone both get OBD at the same time. It finds the reader by itself; if it picked the wrong one, tap the right one below.</p>') : '') +
+    (own ? '<div class="row" style="margin-top:8px"><button id="bObdC" type="button">Classic reader (Veepeak)</button><button id="bObdB" type="button">BLE reader</button><button id="bObdOff" type="button">Disconnect</button></div>' +
+      '<p class="hint">A reader takes one link at a time: when this screen links to it, other screens get no OBD. ' + (via ? '' : 'Choosing this turns the sender box\'s own OBD link off for every screen. ') +
+      'Classic Bluetooth readers like the Veepeak Mini: pair it in Android Settings, Bluetooth first (PIN is usually 1234), then pick it here. Force-stop other OBD apps (Car Scanner, Torque) first. BLE readers like the Vgate iCar Pro BLE do not get paired in Settings; pick them here.</p>' : '') +
+    '</div>';
+}
+function renderBoxObd() {
+  const e = $('#boxObd'); if (!e) return;
+  const i = Box.info || {};
+  let h;
+  if (Box.obd === false) h = '<p class="hint warnc">This sender box runs firmware ' + esc(L.sen.ver || '1.x') + ', which can\'t talk to the reader. Update it to 2.0 in the Sender box card. Until then this screen links to the reader itself.</p>';
+  else if (L.sen.state !== 'on' || Box.obd !== true) h = '<p class="hint">Waiting for the sender box to link.</p>';
+  else {
+    const cur = String(i.ra || '').toLowerCase();
+    h = '<p class="hint">Reader: <b>' + esc(i.rd || 'none found yet') + '</b>' + (i.ra && i.ra !== i.rd ? ' <span class="dim">' + esc(i.ra) + '</span>' : '') +
+      (i.elm ? ' · ' + esc(i.elm) : '') + (i.pr ? ' · ' + esc(i.pr) : '') + (isNum(i.scr) ? ' · screens on the box: ' + i.scr : '') + '</p>';
+    const seen = i.seen || [];
+    if (seen.length) h += '<p class="hint" style="margin-bottom:4px">Found nearby:</p><div class="row" style="flex-wrap:wrap">' +
+      seen.map((x) => '<button type="button" data-rd="' + esc(x[1]) + '" class="' + (String(x[1]).toLowerCase() === cur ? 'pri' : '') + '">' + esc(x[0]) + ' <span class="dim">' + x[2] + ' dBm' + (x[3] ? '' : ', not a reader?') + '</span></button>').join('') + '</div>';
+    h += '<div class="row" style="margin-top:6px"><button type="button" id="bBoxSearch">Forget this reader, search again</button></div>';
+  }
+  if (e.innerHTML === h) return;
+  e.innerHTML = h;
+  e.querySelectorAll('[data-rd]').forEach((b) => b.addEventListener('click', async () => { if (await Box.send('r' + b.dataset.rd)) toast('Sender box switching to that reader'); }));
+  const sb = $('#bBoxSearch'); if (sb) sb.addEventListener('click', async () => { if (await Box.send('s')) toast('Sender box searching for readers'); });
+}
 function renderStatus() {
   const set = (id, h) => { const e = $(id); if (e && e.innerHTML !== h) e.innerHTML = h; };
   set('#stSen', stateText(senState(), L.sen.state === 'on' ? L.sen.name : ''));
@@ -1259,6 +1381,7 @@ function renderStatus() {
   if (oc && ob) { oc.classList.toggle('pri', S.obdKind === 'classic'); ob.classList.toggle('pri', S.obdKind === 'ble'); }
   set('#stObd', stateText(obdState(), L.obd.state === 'on' ? L.obd.kind + (L.obd.proto ? ', ' + L.obd.proto : '') : L.obd.msg));
   set('#stGps', stateText(L.gps.state, isNum(L.gps.acc) ? '±' + Math.round(L.gps.acc) + ' m' : L.gps.msg));
+  renderBoxObd();
 }
 function renderLive() {
   const t = $('#liveT'); if (!t || !$('#sheet').classList.contains('on')) return;
@@ -1387,7 +1510,7 @@ ui();
 Gps.start();
 Senders.remembered();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});   // installable app + works offline
-Obd.remembered();
+if (S.obdVia === 'direct') Obd.remembered();   // otherwise the sender box has the reader (or, if it's an old box, it starts once the box links)
 keepAwake();
 </script>
 </body>
