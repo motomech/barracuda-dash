@@ -1048,9 +1048,9 @@ const Dash = (function () {
     cel.innerHTML = '<path d="M7 11h5V8h7V5h12v3h-6v3h12l4 4h3v-3h3v16h-3v-3h-3l-5 6H17l-4-4H9v4H7z" fill="none" stroke="' + K.color + '" stroke-width="2.6" stroke-linejoin="round"/><path d="M2 15v10M2 20h5" stroke="' + K.color + '" stroke-width="2.6" stroke-linecap="round"/>';
     cel.style.filter = 'drop-shadow(0 0 4px ' + K.color + ')'; cel.style.opacity = 0;
     drums = { trip: cells(G.trip), odo: cells(G.odo), cel };
-    // Ron: the odometer's last cell (tenths) gets a slightly grayer drum so it reads as the tenth
+    // Ron: the last cell (tenths) of the trip and the odometer gets a slightly grayer drum so it reads as the tenth
     const dr = f.art.querySelectorAll('rect[fill="' + G.colors.drum + '"]');
-    if (dr.length === G.trip.cells + G.odo.cells) dr[dr.length - 1].setAttribute('fill', '#3a3a3a');
+    if (dr.length === G.trip.cells + G.odo.cells) [G.trip.cells - 1, dr.length - 1].forEach((i) => dr[i].setAttribute('fill', '#3a3a3a'));
     needle(f.layer, D, 360, 360, G.lo, G.hi, (s) => (s.mph || 0) / G.max, () => '');
     host.appendChild(f.root);
   }
