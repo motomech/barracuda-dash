@@ -405,6 +405,8 @@ function toast(msg, isErr) { const t = $('#toast'); t.textContent = msg; t.class
 // ---------------- sender maths ----------------
 // mV at the sender wire -> ohms. Pull-up rp to vcc, sender to ground: R = rp * V / (Vcc - V).
 const OPEN = 'open', SHORT = 'short';
+// Oil: some senders read open (or past 3000 ohms) at 0 psi, so open oil counts as 0 psi; the quad still
+// shows OIL SENDER OPEN if it stays open with the engine running, and the low oil warning fires.
 function senderOhm(mv) {
   if (!isNum(mv)) return NaN;
   // wire off or sender open. The ESP32 ADC tops out near 3.1 V, below the 3.3 V an open input sits at,
@@ -470,7 +472,7 @@ function readings() {
   if (S.srcSpeed === 'gps') { mph = gpsMph; mphFrom = 'GPS'; }
   else if (S.srcSpeed === 'obd') { mph = obdMph; mphFrom = 'OBD'; }
   else if (isNum(gpsMph)) { mph = gpsMph; mphFrom = 'GPS'; } else { mph = obdMph; mphFrom = 'OBD'; }
-  return { R, fuel: fuelPct(R[0]), oil: oilPsi(R[1]), senT, temp, tempFrom, rpm: obdRpm, volts: obdV, obdCool, obdMph, gpsMph, mph, mphFrom };
+  return { R, fuel: fuelPct(R[0]), oil: R[1] === OPEN && oilOk() ? 0 : oilPsi(R[1]), senT, temp, tempFrom, rpm: obdRpm, volts: obdV, obdCool, obdMph, gpsMph, mph, mphFrom };
 }
 
 // ============================================================================================
@@ -1188,7 +1190,7 @@ const Dash = (function () {
     const q = [];
     if (!demo) {
       if (!isNum(r.fuel)) q.push(L.sen.state !== 'on' ? 'NO SENDERS' : !isNum(S.fuelE) || !isNum(S.fuelF) ? 'FUEL NOT SET UP' : 'FUEL SENDER ' + String(r.R[0]).toUpperCase());
-      else if (!isNum(r.oil)) q.push(!oilOk() ? 'OIL NOT SET UP' : 'OIL SENDER ' + String(r.R[1]).toUpperCase());
+      else if (!isNum(r.oil) || (r.R[1] === OPEN && running)) q.push(!oilOk() ? 'OIL NOT SET UP' : 'OIL SENDER ' + String(r.R[1]).toUpperCase());
       else if (!isNum(r.temp)) q.push('NO TEMP');
     }
     noData('quad', q[0] || '');
