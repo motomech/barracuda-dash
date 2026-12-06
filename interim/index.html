@@ -494,6 +494,7 @@ const Senders = {
       ch.addEventListener('characteristicvaluechanged', (e) => onSenderPacket(e.target.value));
       await ch.startNotifications();
       L.sen.state = 'on'; ui(); toast('Sender box connected'); log('Senders: connected');
+      Obd.wake('sender box linked');
     } catch (e) {
       L.sen.state = 'retry'; ui();
       setTimeout(() => this.connect(), 3000);
@@ -678,22 +679,23 @@ const Obd = {
     L.obd.kind = src.kind === 'classic' ? 'Classic Bluetooth' : 'Bluetooth LE';
     this.run(++this.loopId);
   },
-  // Key off (Ride Deck tells the page through window.bxKey): let go of the reader so it can go to sleep
-  // instead of answering "is the ECU there?" every few seconds. Key on picks it up again.
-  keyOff: false, parked: null,
-  startUnlessKeyOff(src) { if (this.keyOff) this.parked = src; else this.start(src); },
-  key(on) {
-    if (!on === this.keyOff) return;
-    this.keyOff = !on;
-    if (!on) {
-      if (!this.want) return;
-      this.parked = this.src; this.stop(); L.obd.msg = 'let go while the key is off'; ui();
-      log('OBD: key off, reader let go so it can sleep');
-    } else {
-      const p = this.parked; this.parked = null;
-      if (p && !this.want) { log('OBD: key on, reconnecting the reader'); this.start(p); }
-    }
+  // Letting the reader sleep (Ron, 2026-12-05): after 5 minutes with no answer from the ECU (key off),
+  // the page lets go of the reader instead of asking "is the ECU there?" forever. It picks the reader
+  // up again at key on: Ride Deck's window.bxKey(true), the sender box linking, or the car moving.
+  // Key off from Ride Deck no longer drops the reader early; only the 5 minute rule does.
+  parked: null, parkedAt: 0,
+  startUnlessKeyOff(src) { this.parked = null; this.start(src); },
+  park(why) {
+    this.parked = this.src; this.parkedAt = now();
+    this.stop(); L.obd.msg = why; ui();
+    log('OBD: ' + why);
   },
+  wake(why) {
+    const p = this.parked; if (!p || this.want) return;
+    this.parked = null;
+    log('OBD: ' + why + ', reconnecting the reader'); this.start(p);
+  },
+  key(on) { if (on) this.wake('key on'); },
   stopLoop() { this.loopId++; const p = this.pipe; this.pipe = null; if (p) p.close(); },
   stop() { this.want = false; this.stopLoop(); L.obd.state = 'off'; L.obd.msg = ''; ui(); },
   onText(s) {
@@ -728,27 +730,41 @@ const Obd = {
   // changes the status; the link is reopened only when it really closes.
   async run(id) {
     const alive = () => id === this.loopId && this.want;
-    let fails = 0;
+    const QUIET = 5 * 60000;                     // no ECU this long: let the reader sleep
+    let fails = 0, ecuAt = now();
+    const quiet = () => now() - ecuAt > QUIET;
     while (alive()) {
       let why = '';
+      // Each run keeps its own pipe: a run that was replaced (reader re-picked, key on) must never
+      // close the newer run's pipe on its way out.
+      let pipe = null;
       try {
         this.set('connecting', 'Opening the reader');
         log('OBD: opening ' + (this.src.kind === 'classic' ? 'classic Bluetooth reader' : 'BLE reader'));
-        this.pipe = this.src.kind === 'classic' ? new SerialPipe(this.src.port) : new BlePipe(this.src.dev);
-        await this.pipe.open((t) => this.onText(t), (w) => { if (id === this.loopId) log('OBD: ' + w + (this.lastCmd ? ' (last sent: ' + this.lastCmd + ', ' + Math.round(now() - this.lastAt) + ' ms before)' : '')); });
+        pipe = this.src.kind === 'classic' ? new SerialPipe(this.src.port) : new BlePipe(this.src.dev);
+        this.pipe = pipe;
+        await pipe.open((t) => { if (this.pipe === pipe) this.onText(t); }, (w) => { if (id === this.loopId) log('OBD: ' + w + (this.lastCmd ? ' (last sent: ' + this.lastCmd + ', ' + Math.round(now() - this.lastAt) + ' ms before)' : '')); });
+        if (!alive()) throw new Error('replaced');
         log('OBD: link open');
         await this.resetElm();
         fails = 0;
-        while (alive() && !this.pipe.dead) {
-          if (!(await this.findEcu())) { this.set('ecu', 'Reader connected. ECU not answering (key on?)'); await sleep(3000); continue; }
+        while (alive() && !pipe.dead) {
+          if (!(await this.findEcu())) {
+            if (quiet()) break;
+            this.set('ecu', 'Reader connected. ECU not answering (key on?)'); await sleep(3000); continue;
+          }
+          ecuAt = now();
           this.set('on');
           await this.poll(alive);
-          if (alive() && !this.pipe.dead) log('OBD: ECU went quiet');
+          ecuAt = now();
+          if (alive() && !pipe.dead) log('OBD: ECU went quiet');
         }
-        why = this.pipe && this.pipe.dead ? 'link closed' : '';
-      } catch (e) { why = e.message || String(e); log('OBD: ' + why); }
-      const p = this.pipe; this.pipe = null; if (p) await p.close();
+        why = pipe.dead ? 'link closed' : '';
+      } catch (e) { why = e.message || String(e); if (alive()) log('OBD: ' + why); }
+      if (this.pipe === pipe) this.pipe = null;
+      if (pipe) await pipe.close();
       if (!alive()) break;
+      if (quiet()) { this.park('no ECU for 5 min (key off?), reader let go so it can sleep'); break; }
       fails++;
       this.set('retry', why);
       await sleep(Math.min(15000, 2000 * fails));
@@ -786,7 +802,7 @@ const Obd = {
   async poll(alive) {
     let slot = 0, misses = 0, lastCodes = now() - 40000, got = 0;
     while (alive() && !this.pipe.dead) {
-      let ok = false;
+      let ok = false, volts = false;
       // RPM gets 3 of every 4 requests so the tach keeps up with the pedal; the rest take turns.
       if (slot++ % 4 !== 3 && this.has(0x0C)) {
         const d = await this.q(0x0C, 2); if (d) { L.obd.rpm = ((d[0] << 8) | d[1]) / 4; L.obd.rpmT = now(); ok = true; }
@@ -795,9 +811,11 @@ const Obd = {
         if (k === 1 && S.srcSpeed !== 'obd' && now() - L.gps.t < FRESH_GPS) k = 0;   // GPS has the speed: skip OBD speed
         if (k === 0 && this.has(0x05)) { const d = await this.q(0x05, 1); if (d) { L.obd.cool = (d[0] - 40) * 9 / 5 + 32; L.obd.coolT = now(); ok = true; } }
         else if (k === 1 && this.has(0x0D)) { const d = await this.q(0x0D, 1); if (d) { L.obd.mph = d[0] * 0.621371; L.obd.mphT = now(); ok = true; } }
-        else { const r = await this.cmd('ATRV', 1500), m = r && /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); ok = true; } }
+        else { const r = await this.cmd('ATRV', 1500), m = r && /(\d{1,2}\.\d)\s*V/i.exec(r), v = m ? parseFloat(m[1]) : NaN; if (isFinite(v) && v > 3 && v < 20) { L.obd.volts = v; L.obd.voltsT = now(); } volts = true; }
       }
-      misses = ok ? 0 : misses + 1;
+      // ATRV is the reader measuring the battery itself, so it answers with the key off too: only
+      // answers from the ECU count as "the car is on"
+      if (!volts) misses = ok ? 0 : misses + 1;
       if (ok && ++got === 20) log('OBD: readings coming in');
       if (misses > 20) return;                       // back to looking for the ECU, link stays open
       if (now() - lastCodes > 60000) { lastCodes = now(); log('OBD: reading trouble codes'); await this.readCodes(); log('OBD: codes ' + (L.obd.codes && L.obd.codes.length ? L.obd.codes.join(' ') : 'none')); }
@@ -826,6 +844,7 @@ const Gps = {
       }
       this.last = { c, ts: p.timestamp };
       if (isNum(mps)) { L.gps.mph = mps * 2.236936; L.gps.t = t; }
+      if (L.gps.mph > 5 && c.accuracy < 30 && Obd.parked && t - Obd.parkedAt > 60000) Obd.wake('car moving');
       L.gps.acc = c.accuracy; L.gps.state = c.accuracy < 30 ? 'on' : 'weak'; L.gps.msg = '';
       ui();
     }, (e) => { L.gps.state = 'crit'; L.gps.msg = e.code === 1 ? 'location permission is off' : e.message; ui(); },
@@ -843,8 +862,10 @@ function dist(a, b) {
 // between writes the page keeps adding GPS miles so the drum moves smoothly, then snaps to Garage Log.
 const GL = { odo: NaN, v: '', t: 0 };
 const glLinked = () => GL.t > 0 && now() - GL.t < 60000;
-// Ride Deck calls window.bxKey(false) a while after key off and window.bxKey(true) at key on.
+// Ride Deck calls window.bxKey(true) at key on (it also sends false at key off, which the page ignores now).
 window.bxKey = (on) => Obd.key(!!on);
+// status chips: 'connected' only while readings really come in
+setInterval(ui, 2000);
 window.bxGarage = (o) => {
   if (!o || o.odo == null || o.odo === '') return;   // Garage Log has no vehicle linked: keep ours
   const odo = Number(o.odo);
@@ -1106,9 +1127,13 @@ function chip(id, state, title) {
   const c = $(id); const cls = state === 'on' ? 'ok' : state === 'off' ? '' : state === 'crit' ? 'crit' : 'warn';
   c.className = 'chip ' + cls; c.title = title;
 }
+// linked but nothing coming in for a few seconds shows amber ("stale"), not green
+const senState = () => (L.sen.state === 'on' && now() - L.sen.t > 5000 ? 'stale' : L.sen.state);
+const obdState = () => { const o = L.obd; return o.state === 'on' && now() - Math.max(o.rpmT, o.coolT, o.voltsT, o.mphT) > 8000 ? 'stale' : o.state; };
 function ui() {
-  chip('#chipSen', L.sen.state, 'Sender box: ' + L.sen.state);
-  chip('#chipObd', L.obd.state, 'OBD: ' + L.obd.state + (L.obd.msg ? ' - ' + L.obd.msg : ''));
+  const senSt = senState(), obdSt = obdState(), o = L.obd;
+  chip('#chipSen', senSt, 'Sender box: ' + (senSt === 'stale' ? 'linked, no readings' : L.sen.state));
+  chip('#chipObd', obdSt, 'OBD: ' + (obdSt === 'stale' ? 'linked, no readings' : o.state) + (o.msg ? ' - ' + o.msg : ''));
   chip('#chipGps', L.gps.state === 'weak' ? 'connecting' : L.gps.state, 'GPS: ' + L.gps.state + (L.gps.msg ? ' - ' + L.gps.msg : ''));
   if ($('#sheet').classList.contains('on')) renderStatus();
 }
@@ -1118,7 +1143,7 @@ function ui() {
 // ============================================================================================
 const f1 = (v, d) => (isNum(v) ? v.toFixed(d == null ? 1 : d) : (v === OPEN ? 'open' : v === SHORT ? 'shorted' : '–'));
 function stateText(st, msg) {
-  return { on: '<span class="okc">Connected</span>', off: 'Not connected', connecting: '<span class="warnc">Connecting…</span>', retry: '<span class="warnc">Reconnecting…</span>', weak: '<span class="warnc">Weak signal</span>', ecu: '<span class="warnc">Reader connected, no ECU</span>', crit: '<span class="critc">Not available</span>' }[st] + (msg ? ' <span class="dim">(' + esc(msg) + ')</span>' : '');
+  return { on: '<span class="okc">Connected</span>', off: 'Not connected', connecting: '<span class="warnc">Connecting…</span>', retry: '<span class="warnc">Reconnecting…</span>', weak: '<span class="warnc">Weak signal</span>', ecu: '<span class="warnc">Reader connected, no ECU</span>', crit: '<span class="critc">Not available</span>', stale: '<span class="warnc">Linked, no readings</span>' }[st] + (msg ? ' <span class="dim">(' + esc(msg) + ')</span>' : '');
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
 function numIn(key, label, step, hint) {
@@ -1186,7 +1211,7 @@ function renderSheet() {
   on('#shClose', closeSheet);
   on('#otaFile', (e) => { const f = e.target.files && e.target.files[0]; if (f) Senders.update(f); e.target.value = ''; }, 'change');
   on('#bSen', () => Senders.pick()); on('#bSenOff', () => Senders.stop());
-  on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => Obd.stop());
+  on('#bObdC', () => Obd.pickClassic()); on('#bObdB', () => Obd.pickBle()); on('#bObdOff', () => { Obd.parked = null; Obd.stop(); });
   on('#bGps', () => Gps.start());
   const cap = (i) => { const r = readings().R[i]; if (!isNum(r)) { toast('No sender reading (' + f1(r) + ')', true); return null; } return Math.round(r * 10) / 10; };
   on('#cFuelE', () => { const r = cap(0); if (r != null) { S.fuelE = r; save(); renderSheet(); toast('Empty set: ' + r + ' ohms'); } });
@@ -1207,9 +1232,9 @@ function renderSheet() {
 }
 function renderStatus() {
   const set = (id, h) => { const e = $(id); if (e && e.innerHTML !== h) e.innerHTML = h; };
-  set('#stSen', stateText(L.sen.state, L.sen.state === 'on' ? L.sen.name : ''));
+  set('#stSen', stateText(senState(), L.sen.state === 'on' ? L.sen.name : ''));
   set('#senVer', L.sen.state === 'on' ? (L.sen.ver || '?') : '-');
-  set('#stObd', stateText(L.obd.state, L.obd.state === 'on' ? L.obd.kind + (L.obd.proto ? ', ' + L.obd.proto : '') : L.obd.msg));
+  set('#stObd', stateText(obdState(), L.obd.state === 'on' ? L.obd.kind + (L.obd.proto ? ', ' + L.obd.proto : '') : L.obd.msg));
   set('#stGps', stateText(L.gps.state, isNum(L.gps.acc) ? '±' + Math.round(L.gps.acc) + ' m' : L.gps.msg));
 }
 function renderLive() {
